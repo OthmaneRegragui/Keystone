@@ -11,6 +11,9 @@ pub struct MirrorJob {
     pub job_type: String,
     pub source_bucket: String,
     pub target_bucket: String,
+    /// Optional '/'-separated virtual-folder prefix in the target bucket.
+    /// `"y"` means mirrored item `x1` appears as `y/x1`; empty means root.
+    pub target_path: String,
     /// Daily UTC start time in `HH:MM` form.
     pub schedule_time: String,
     pub enabled: bool,

@@ -664,12 +664,12 @@ Admin-managed scheduled "robots" that copy every active user link from `source_b
 | Method | Path | Purpose |
 |--------|------|---------|
 | GET | `/api/admin/mirror-jobs` | List all jobs |
-| POST | `/api/admin/mirror-jobs` | Create: `{ "name", "source_bucket", "target_bucket", "schedule_time": "00:00", "enabled": true, "prune": false }` |
+| POST | `/api/admin/mirror-jobs` | Create: `{ "name", "source_bucket", "target_bucket", "target_path": "./y/", "schedule_time": "00:00", "enabled": true, "prune": false }` |
 | PUT | `/api/admin/mirror-jobs/:id` | Update a job (same body as create) |
 | DELETE | `/api/admin/mirror-jobs/:id` | Delete a job; already-mirrored files are left in place |
 | POST | `/api/admin/mirror-jobs/:id/run` | Queue the job for an immediate one-off run |
 
-`schedule_time` is a daily UTC `HH:MM` start time. `prune` (default `false`) removes only target links created by that job once their matching source link no longer exists. Jobs run sequentially in the background; the admin **Mirrors** tab shows live status, last-run counts, and errors.
+`schedule_time` is a daily UTC `HH:MM` start time. `target_path` is an optional virtual-folder prefix inside the target bucket: `./y/` (stored as `y`) makes a source folder `x1` appear as `y/x1`; empty mirrors into the bucket root. `prune` (default `false`) removes only target links created by that job once their matching source link no longer exists. Jobs run sequentially in the background; the admin **Mirrors** tab shows live status, last-run counts, and errors.
 
 #### Storage Paths
 Storage paths group buckets onto on-disk directories. The current base (first `STORAGE_LOCAL_PATHS` entry) is reported by `storage-base`; new paths are created under it.

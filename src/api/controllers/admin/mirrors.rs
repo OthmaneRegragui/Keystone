@@ -11,10 +11,12 @@ use crate::db::repos::mirror_jobs::{MirrorJobChanges, NewMirrorJob};
 use crate::db::repos::{BucketRepository, MirrorJobRepository};
 use crate::dto::*;
 use crate::error::{AppError, AppResult};
+use crate::utils::names::validate_component_name;
 use crate::utils::schedule::{next_run_after, parse_schedule_time};
 use crate::AppState;
 
 const MAX_JOB_NAME_LEN: usize = 200;
+const MAX_TARGET_PATH_LEN: usize = 1024;
 
 fn validate_job_name(name: &str) -> AppResult<String> {
     let name = name.trim();
@@ -54,6 +56,39 @@ async fn validate_buckets(state: &AppState, source: &str, target: &str) -> AppRe
     Ok(())
 }
 
+/// Normalize an optional target folder prefix. Users type paths like `./y/`
+/// or `/y/z`; store them as `y` / `y/z` so the worker can create one virtual
+/// folder per segment in the target bucket.
+fn validate_target_path(path: &str) -> AppResult<String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Ok(String::new());
+    }
+    let path = path
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .trim_end_matches('/');
+    if path.is_empty() {
+        return Ok(String::new());
+    }
+    if path.len() > MAX_TARGET_PATH_LEN {
+        return Err(AppError::Validation(format!(
+            "target path must be at most {MAX_TARGET_PATH_LEN} characters"
+        )));
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    for segment in &segments {
+        if segment.is_empty() {
+            return Err(AppError::Validation(
+                "target path contains an empty segment".into(),
+            ));
+        }
+        validate_component_name(segment)
+            .map_err(|e| AppError::Validation(format!("invalid target path: {e}")))?;
+    }
+    Ok(segments.join("/"))
+}
+
 fn validate_schedule(schedule_time: &str) -> AppResult<String> {
     parse_schedule_time(schedule_time).map_err(AppError::Validation)?;
     Ok(schedule_time.trim().to_string())
@@ -87,6 +122,7 @@ pub async fn create_mirror_job(
 
     let name = validate_job_name(&body.name)?;
     validate_buckets(&state, &body.source_bucket, &body.target_bucket).await?;
+    let target_path = validate_target_path(&body.target_path)?;
     let schedule_time = validate_schedule(&body.schedule_time)?;
     let next_run_at = schedule_next(&schedule_time, body.enabled)?;
 
@@ -98,6 +134,7 @@ pub async fn create_mirror_job(
             job_type: "mirror_bucket".to_string(),
             source_bucket: body.source_bucket.clone(),
             target_bucket: body.target_bucket.clone(),
+            target_path,
             schedule_time,
             enabled: body.enabled,
             prune: body.prune,
@@ -133,6 +170,7 @@ pub async fn update_mirror_job(
 
     let name = validate_job_name(&body.name)?;
     validate_buckets(&state, &body.source_bucket, &body.target_bucket).await?;
+    let target_path = validate_target_path(&body.target_path)?;
     let schedule_time = validate_schedule(&body.schedule_time)?;
     let next_run_at = schedule_next(&schedule_time, body.enabled)?;
 
@@ -143,6 +181,7 @@ pub async fn update_mirror_job(
             name,
             source_bucket: body.source_bucket,
             target_bucket: body.target_bucket,
+            target_path,
             schedule_time,
             enabled: body.enabled,
             prune: body.prune,

@@ -23,9 +23,9 @@ const POLL_INTERVAL: Duration = Duration::from_secs(30);
 /// was killed) and is released so the next scheduled run can proceed.
 const STALE_RUNNING_AFTER_HOURS: i64 = 12;
 
-struct MirrorStats {
-    files_copied: i32,
-    files_pruned: i32,
+pub struct MirrorStats {
+    pub files_copied: i32,
+    pub files_pruned: i32,
 }
 
 /// Background scheduler for admin-managed mirror jobs. One job at a time is
@@ -161,7 +161,7 @@ async fn execute_claimed_job(state: &Arc<AppState>, job: MirrorJob) {
     }
 }
 
-async fn run_mirror(state: &Arc<AppState>, job: &MirrorJob) -> AppResult<MirrorStats> {
+pub async fn run_mirror(state: &Arc<AppState>, job: &MirrorJob) -> AppResult<MirrorStats> {
     let pool = state.db.pool();
 
     // Buckets can be renamed/deleted between scheduling and execution.
@@ -183,19 +183,33 @@ async fn run_mirror(state: &Arc<AppState>, job: &MirrorJob) -> AppResult<MirrorS
     let mut seen_target_folders: HashSet<String> = HashSet::new();
 
     let mut folders_by_user: HashMap<String, Vec<MirrorSourceFolder>> = HashMap::new();
-    for folder in source_folders {
+    for folder in &source_folders {
         folders_by_user
             .entry(folder.user_id.clone())
             .or_default()
-            .push(folder);
+            .push(folder.clone());
+    }
+
+    // The optional target path is a virtual folder chain created per user. It
+    // must exist even for users that only have files at the source root.
+    let mut users: HashSet<String> = folders_by_user.keys().cloned().collect();
+    for file in &source_files {
+        users.insert(file.user_id.clone());
+    }
+    let mut prefix_by_user: HashMap<String, Option<String>> = HashMap::new();
+    for user_id in users {
+        let prefix = ensure_target_prefix(state, job, &user_id, &mut seen_target_folders).await?;
+        prefix_by_user.insert(user_id.clone(), prefix);
     }
 
     for (user_id, folders) in folders_by_user {
+        let prefix_root = prefix_by_user.get(&user_id).cloned().flatten();
         mirror_user_folders(
             state,
             job,
             &user_id,
             folders,
+            prefix_root.as_deref(),
             &mut folder_map,
             &mut seen_target_folders,
         )
@@ -212,11 +226,12 @@ async fn run_mirror(state: &Arc<AppState>, job: &MirrorJob) -> AppResult<MirrorS
             .folder_id
             .as_ref()
             .and_then(|id| folder_map.get(id))
-            .cloned();
+            .cloned()
+            .or_else(|| prefix_by_user.get(&source_file.user_id).cloned().flatten());
 
         if source_file.folder_id.is_some() && folder_id.is_none() {
             warn!(
-                "mirror job '{}': folder for '{}' was not mapped; placing it at the bucket root",
+                "mirror job '{}': folder for '{}' was not mapped; placing it at the target path root",
                 job.name, source_file.original_name
             );
         }
@@ -259,12 +274,70 @@ async fn run_mirror(state: &Arc<AppState>, job: &MirrorJob) -> AppResult<MirrorS
     Ok(stats)
 }
 
+/// Create (or revive) the job's optional target folder chain for one user and
+/// return the id of its deepest folder. Those folders are added to `seen` so
+/// pruning never removes the prefix itself.
+async fn ensure_target_prefix(
+    state: &Arc<AppState>,
+    job: &MirrorJob,
+    user_id: &str,
+    seen: &mut HashSet<String>,
+) -> AppResult<Option<String>> {
+    if job.target_path.is_empty() {
+        return Ok(None);
+    }
+
+    let pool = state.db.pool();
+    let mut parent: Option<String> = None;
+    for segment in job.target_path.split('/') {
+        let id = match MirrorJobRepository::find_target_folder(
+            pool,
+            user_id,
+            &job.target_bucket,
+            parent.as_deref(),
+            segment,
+        )
+        .await?
+        {
+            Some(existing) => {
+                MirrorJobRepository::refresh_target_folder(
+                    pool,
+                    &existing.id,
+                    parent.as_deref(),
+                    job.id,
+                )
+                .await?;
+                existing.id
+            }
+            None => {
+                let id = Uuid::new_v4();
+                MirrorJobRepository::create_target_folder(
+                    pool,
+                    id,
+                    user_id,
+                    &job.target_bucket,
+                    parent.as_deref(),
+                    segment,
+                    job.id,
+                )
+                .await?;
+                id.to_string()
+            }
+        };
+        seen.insert(id.clone());
+        parent = Some(id);
+    }
+
+    Ok(parent)
+}
+
 /// Recreate the user's source folder tree in the target bucket, parent first.
 async fn mirror_user_folders(
     state: &Arc<AppState>,
     job: &MirrorJob,
     user_id: &str,
     mut folders: Vec<MirrorSourceFolder>,
+    prefix_root: Option<&str>,
     folder_map: &mut HashMap<String, String>,
     seen_target_folders: &mut HashSet<String>,
 ) -> AppResult<()> {
@@ -282,11 +355,12 @@ async fn mirror_user_folders(
             .parent_id
             .as_ref()
             .and_then(|id| folder_map.get(id))
-            .cloned();
+            .cloned()
+            .or_else(|| prefix_root.map(str::to_string));
 
         if folder.parent_id.is_some() && parent_target.is_none() {
             warn!(
-                "mirror job '{}': parent of folder '{}' was not mapped; placing it at the bucket root",
+                "mirror job '{}': parent of folder '{}' was not mapped; placing it at the target path root",
                 job.name, folder.name
             );
         }

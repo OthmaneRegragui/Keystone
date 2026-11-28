@@ -81,6 +81,7 @@
                 bots: [],
                 users: [],
                 buckets: [],
+                bucketsLoading: false,
                 loading: true,
                 error: '',
                 isAdmin: false,
@@ -157,16 +158,35 @@
                             .then(function(r) { return r.ok ? r.json() : []; })
                             .then(function(d) { self.users = d || []; })
                             .catch(function() {});
-                        self.authFetch('/api/admin/buckets')
-                            .then(function(r) { return r.ok ? r.json() : []; })
-                            .then(function(d) { self.buckets = d || []; })
-                            .catch(function() {});
-                    } else {
-                        self.authFetch('/api/buckets')
-                            .then(function(r) { return r.ok ? r.json() : []; })
-                            .then(function(d) { self.buckets = d || []; })
-                            .catch(function() {});
                     }
+                },
+                // Path rules may only reference buckets the bot owner can
+                // reach. Reload them whenever the owner changes so admins
+                // editing someone else's bot don't see unrelated buckets.
+                loadBuckets: function(userId) {
+                    var self = this;
+                    var ownerId = userId || self.form.user_id || self.userId;
+                    var seq = (self.bucketLoadSeq || 0) + 1;
+                    self.bucketLoadSeq = seq;
+                    self.bucketsLoading = true;
+                    self.buckets = [];
+                    self.authFetch('/api/admin/bots/available-buckets?user_id=' + encodeURIComponent(ownerId))
+                        .then(function(r) {
+                            if (!r.ok) throw new Error('request failed');
+                            return r.json();
+                        })
+                        .then(function(d) {
+                            // Ignore responses from a previous owner/modal.
+                            if (seq !== self.bucketLoadSeq || self.form.user_id !== ownerId) return;
+                            self.buckets = d || [];
+                            var accessible = {};
+                            self.buckets.forEach(function(b) { accessible[b.name] = true; });
+                            self.form.path_rules = self.form.path_rules.filter(function(rule) {
+                                return !!accessible[rule.bucket];
+                            });
+                        })
+                        .catch(function() {})
+                        .finally(function() { self.bucketsLoading = false; });
                 },
                 visibleBots: function() {
                     var self = this;
@@ -237,6 +257,7 @@
                     this.showEditId = null;
                     this.formError = '';
                     this.createdKey = null;
+                    this.loadBuckets(this.form.user_id);
                 },
                 openEdit: function(b) {
                     this.editing = b;
@@ -257,6 +278,7 @@
                     this.showCreate = false;
                     this.formError = '';
                     this.createdKey = null;
+                    this.loadBuckets(b.user_id);
                 },
                 closeModals: function() {
                     this.showCreate = false;
@@ -266,8 +288,8 @@
                     this.createdKey = null;
                 },
                 addRule: function() {
-                    var bucket = this.buckets.length ? this.buckets[0].name : '';
-                    this.form.path_rules.push({ bucket: bucket, path: '', status: 'allow' });
+                    if (!this.buckets.length) return;
+                    this.form.path_rules.push({ bucket: this.buckets[0].name, path: '', status: 'allow' });
                 },
                 removeRule: function(i) {
                     this.form.path_rules.splice(i, 1);
@@ -548,7 +570,7 @@
                             <div class="space-y-4">
                                 <div x-show="isAdmin">
                                     <label class="block text-sm font-medium text-gray-700 mb-1">Owner user</label>
-                                    <select x-model="form.user_id" class="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm focus:border-indigo-400 focus:ring-1 focus:ring-indigo-400 transition">
+                                    <select x-model="form.user_id" x-on:change="loadBuckets($event.target.value)" class="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm focus:border-indigo-400 focus:ring-1 focus:ring-indigo-400 transition">
                                         <template x-for="u in users" :key="u.id">
                                             <option :value="u.id" x-text="u.username + (u.email ? ' (' + u.email + ')' : '')"></option>
                                         </template>
@@ -577,6 +599,8 @@
                                 <div>
                                     <label class="block text-sm font-medium text-gray-700 mb-2">Path rules</label>
                                     <p class="text-xs text-gray-400 mb-2">A bucket with no rule is fully accessible. Empty path = the whole bucket. Block rules always override allow rules.</p>
+                                    <p x-show="bucketsLoading" class="text-xs text-indigo-500 mb-2">Loading buckets available to this owner…</p>
+                                    <p x-show="!bucketsLoading && !buckets.length" class="text-xs text-amber-600 mb-2">This owner has no accessible buckets.</p>
                                     <div class="border border-gray-200 rounded-lg overflow-hidden">
                                         <table class="w-full text-sm">
                                             <thead>
@@ -621,7 +645,7 @@
                                             </tbody>
                                         </table>
                                     </div>
-                                    <button x-on:click="addRule()" class="mt-2 text-sm font-medium text-indigo-600 hover:text-indigo-700 transition">+ Add rule</button>
+                                    <button x-on:click="addRule()" :disabled="bucketsLoading || !buckets.length" class="mt-2 text-sm font-medium text-indigo-600 hover:text-indigo-700 transition disabled:opacity-50 disabled:cursor-not-allowed">+ Add rule</button>
                                 </div>
                                 <div class="grid grid-cols-2 gap-4">
                                     <div>
@@ -692,6 +716,8 @@
                         <div>
                             <label class="block text-sm font-medium text-gray-700 mb-2">Path rules</label>
                             <p class="text-xs text-gray-400 mb-2">A bucket with no rule is fully accessible. Empty path = the whole bucket. Block rules always override allow rules.</p>
+                            <p x-show="bucketsLoading" class="text-xs text-indigo-500 mb-2">Loading buckets available to this owner…</p>
+                            <p x-show="!bucketsLoading && !buckets.length" class="text-xs text-amber-600 mb-2">This owner has no accessible buckets.</p>
                             <div class="border border-gray-200 rounded-lg overflow-hidden">
                                 <table class="w-full text-sm">
                                     <thead>
@@ -736,7 +762,7 @@
                                     </tbody>
                                 </table>
                             </div>
-                            <button x-on:click="addRule()" class="mt-2 text-sm font-medium text-indigo-600 hover:text-indigo-700 transition">+ Add rule</button>
+                            <button x-on:click="addRule()" :disabled="bucketsLoading || !buckets.length" class="mt-2 text-sm font-medium text-indigo-600 hover:text-indigo-700 transition disabled:opacity-50 disabled:cursor-not-allowed">+ Add rule</button>
                         </div>
                         <div>
                             <label class="block text-sm font-medium text-gray-700 mb-1">Upload limit (bytes)</label>

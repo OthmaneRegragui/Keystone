@@ -1288,6 +1288,7 @@ async fn test_mirror_job_round_trip_and_prune() {
             job_type: "mirror_bucket".into(),
             source_bucket: source_bucket.clone(),
             target_bucket: target_bucket.clone(),
+            target_path: String::new(),
             schedule_time: "00:00".into(),
             enabled: true,
             prune: true,
@@ -1455,6 +1456,7 @@ async fn test_mirror_job_round_trip_and_prune() {
             name: format!("renamed_{suffix}"),
             source_bucket: source_bucket.clone(),
             target_bucket: target_bucket.clone(),
+            target_path: String::new(),
             schedule_time: "12:30".into(),
             enabled: true,
             prune: false,
@@ -1473,4 +1475,169 @@ async fn test_mirror_job_round_trip_and_prune() {
         .await
         .unwrap()
         .is_none());
+}
+
+#[tokio::test]
+async fn test_mirror_job_target_path_prefixes_folder_tree() {
+    let (state, _temp) = helpers::build_test_state().await;
+    let pool = state.db.pool();
+    let user_id = create_test_user(pool).await;
+
+    let suffix = &Uuid::new_v4().to_string()[..8];
+    let source_bucket = format!("src_prefix_{suffix}");
+    let target_bucket = format!("dst_prefix_{suffix}");
+    BucketRepository::create(pool, &source_bucket, "/tmp/src_prefix")
+        .await
+        .unwrap();
+    BucketRepository::create(pool, &target_bucket, "/tmp/dst_prefix")
+        .await
+        .unwrap();
+
+    // Source has a folder "x1" plus a file at the bucket root.
+    let source_folder = FolderRepository::create(
+        pool,
+        FolderRecord::new(user_id, source_bucket.clone(), "x1".into(), None),
+    )
+    .await
+    .unwrap();
+
+    let hash1 = format!("{:064x}", Uuid::new_v4().as_u128());
+    let file1 = create_test_file(pool, &hash1).await;
+    let mut link1 = UserFileRecord::new(
+        user_id,
+        file1,
+        "nested.txt".into(),
+        Some("text/plain".into()),
+        Some(source_bucket.clone()),
+    );
+    link1.folder_id = Some(source_folder.id);
+    let link1 = UserFileRepository::create(pool, link1).await.unwrap();
+
+    let hash2 = format!("{:064x}", Uuid::new_v4().as_u128());
+    let file2 = create_test_file(pool, &hash2).await;
+    let link2 = UserFileRepository::create(
+        pool,
+        UserFileRecord::new(
+            user_id,
+            file2,
+            "root.txt".into(),
+            Some("text/plain".into()),
+            Some(source_bucket.clone()),
+        ),
+    )
+    .await
+    .unwrap();
+
+    // Pretend the blobs are already in the target backend so the worker skips
+    // physical I/O and only exercises the logical mirroring.
+    for (file_id, hash) in [(file1, &hash1), (file2, &hash2)] {
+        StorageObjectRepository::create(
+            pool,
+            CreateStorageObjectData {
+                file_id,
+                backend: target_bucket.clone(),
+                storage_path: format!("{}/{}/{}", &hash[..2], &hash[2..4], hash),
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let job = MirrorJobRepository::create(
+        pool,
+        NewMirrorJob {
+            id: Uuid::new_v4(),
+            name: format!("prefixed_mirror_{suffix}"),
+            job_type: "mirror_bucket".into(),
+            source_bucket: source_bucket.clone(),
+            target_bucket: target_bucket.clone(),
+            target_path: "y".into(),
+            schedule_time: "00:00".into(),
+            enabled: true,
+            prune: true,
+            next_run_at: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let stats = keystone::utils::workers::mirror::run_mirror(&state, &job)
+        .await
+        .unwrap();
+    assert_eq!(stats.files_copied, 2);
+
+    let (prefix_folder, _) = FolderRepository::resolve_path(
+        pool,
+        user_id,
+        &target_bucket,
+        "y",
+    )
+    .await
+    .unwrap()
+    .expect("target prefix folder missing");
+    let (nested_folder, _) = FolderRepository::resolve_path(
+        pool,
+        user_id,
+        &target_bucket,
+        "y/x1",
+    )
+    .await
+    .unwrap()
+    .expect("source folder x1 was not mirrored under y");
+
+    let uid = user_id.to_string();
+    let target_nested = MirrorJobRepository::find_target_user_file(
+        pool,
+        &uid,
+        &file1.to_string(),
+        "nested.txt",
+        &target_bucket,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        target_nested.folder_id.as_deref(),
+        Some(nested_folder.to_string().as_str())
+    );
+    let target_root = MirrorJobRepository::find_target_user_file(
+        pool,
+        &uid,
+        &file2.to_string(),
+        "root.txt",
+        &target_bucket,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        target_root.folder_id.as_deref(),
+        Some(prefix_folder.to_string().as_str())
+    );
+
+    // Re-running does not duplicate the prefix or the mirrored links.
+    let rerun = keystone::utils::workers::mirror::run_mirror(&state, &job)
+        .await
+        .unwrap();
+    assert_eq!(rerun.files_copied, 0);
+    assert!(FolderRepository::resolve_path(pool, user_id, &target_bucket, "y/x1")
+        .await
+        .unwrap()
+        .is_some());
+
+    // Pruning removes links but leaves the prefix and mirrored folders in place.
+    UserFileRepository::delete(pool, link1.id).await.unwrap();
+    UserFileRepository::delete(pool, link2.id).await.unwrap();
+    let pruned = keystone::utils::workers::mirror::run_mirror(&state, &job)
+        .await
+        .unwrap();
+    assert_eq!(pruned.files_pruned, 2);
+    assert!(FolderRepository::resolve_path(pool, user_id, &target_bucket, "y/x1")
+        .await
+        .unwrap()
+        .is_some());
+    assert!(FolderRepository::resolve_path(pool, user_id, &target_bucket, "y")
+        .await
+        .unwrap()
+        .is_some());
 }

@@ -168,6 +168,8 @@ pub struct CreateMirrorJobRequest {
     pub name: String,
     pub source_bucket: String,
     pub target_bucket: String,
+    #[serde(default)]
+    pub target_path: String,
     pub schedule_time: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -180,6 +182,8 @@ pub struct UpdateMirrorJobRequest {
     pub name: String,
     pub source_bucket: String,
     pub target_bucket: String,
+    #[serde(default)]
+    pub target_path: String,
     pub schedule_time: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -238,6 +242,7 @@ pub struct MirrorJobDto {
     pub job_type: String,
     pub source_bucket: String,
     pub target_bucket: String,
+    pub target_path: String,
     pub schedule_time: String,
     pub enabled: bool,
     pub prune: bool,
@@ -261,6 +266,7 @@ impl From<MirrorJob> for MirrorJobDto {
             job_type: job.job_type,
             source_bucket: job.source_bucket,
             target_bucket: job.target_bucket,
+            target_path: job.target_path,
             schedule_time: job.schedule_time,
             enabled: job.enabled,
             prune: job.prune,

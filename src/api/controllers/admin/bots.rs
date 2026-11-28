@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::Json;
 use chrono::{Duration, Utc};
 use crate::error::{AppError, AppResult};
@@ -178,6 +178,50 @@ pub async fn list_bots(
     for bot in bots {
         dtos.push(admin_bot_dto(&state, bot).await?);
     }
+    Ok(Json(dtos))
+}
+
+/// GET /api/admin/bots/available-buckets?user_id=<uuid> — buckets accessible to
+/// the bot owner, for populating path-rule bucket selectors. Admins may query
+/// any user; eligible users are always restricted to their own account (the
+/// same owner scoping enforced by create/update).
+pub async fn list_bot_owner_buckets(
+    State(state): State<Arc<AppState>>,
+    auth: AuthUser,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+) -> AppResult<Json<Vec<UserBucketDto>>> {
+    let is_admin = bot_manage_scope(&state, &auth).await?;
+
+    let owner_id = match params.get("user_id") {
+        Some(user_id) => {
+            let owner_id = Uuid::parse_str(user_id)
+                .map_err(|_| AppError::BadRequest("invalid user id".into()))?;
+            if !is_admin && owner_id != auth.user_id {
+                return Err(AppError::Forbidden(
+                    "cannot view buckets for another user".into(),
+                ));
+            }
+            UserRepository::find_by_id(state.db.pool(), owner_id)
+                .await?
+                .ok_or_else(|| AppError::NotFound("user not found".into()))?;
+            owner_id
+        }
+        None => auth.user_id,
+    };
+
+    let buckets = BucketRepository::list_accessible_to_user(state.db.pool(), &owner_id.to_string())
+        .await?;
+    let dtos = buckets
+        .into_iter()
+        .map(|b| UserBucketDto {
+            id: b.id,
+            name: b.name,
+            can_upload: b.can_upload,
+            can_download: b.can_download,
+            user_storage_limit: b.user_storage_limit,
+        })
+        .collect();
+
     Ok(Json(dtos))
 }
 

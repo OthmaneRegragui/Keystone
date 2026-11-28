@@ -15,6 +15,7 @@ pub struct NewMirrorJob {
     pub job_type: String,
     pub source_bucket: String,
     pub target_bucket: String,
+    pub target_path: String,
     pub schedule_time: String,
     pub enabled: bool,
     pub prune: bool,
@@ -25,6 +26,7 @@ pub struct MirrorJobChanges {
     pub name: String,
     pub source_bucket: String,
     pub target_bucket: String,
+    pub target_path: String,
     pub schedule_time: String,
     pub enabled: bool,
     pub prune: bool,
@@ -50,9 +52,9 @@ impl MirrorJobRepository {
         let now = Utc::now().to_rfc3339();
         let row = sqlx::query_as::<_, MirrorJobRow>(
             r#"INSERT INTO mirror_jobs
-                   (id, name, job_type, source_bucket, target_bucket, schedule_time,
-                    enabled, prune, next_run_at, created_at, updated_at)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)
+                   (id, name, job_type, source_bucket, target_bucket, target_path,
+                    schedule_time, enabled, prune, next_run_at, created_at, updated_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)
                RETURNING *"#,
         )
         .bind(job.id.to_string())
@@ -60,6 +62,7 @@ impl MirrorJobRepository {
         .bind(job.job_type)
         .bind(job.source_bucket)
         .bind(job.target_bucket)
+        .bind(job.target_path)
         .bind(job.schedule_time)
         .bind(job.enabled)
         .bind(job.prune)
@@ -104,8 +107,8 @@ impl MirrorJobRepository {
         let row = sqlx::query_as::<_, MirrorJobRow>(
             r#"UPDATE mirror_jobs
                SET name = $2, source_bucket = $3, target_bucket = $4,
-                   schedule_time = $5, enabled = $6, prune = $7,
-                   next_run_at = $8, updated_at = $9
+                   target_path = $5, schedule_time = $6, enabled = $7, prune = $8,
+                   next_run_at = $9, updated_at = $10
                WHERE id = $1
                RETURNING *"#,
         )
@@ -113,6 +116,7 @@ impl MirrorJobRepository {
         .bind(changes.name)
         .bind(changes.source_bucket)
         .bind(changes.target_bucket)
+        .bind(changes.target_path)
         .bind(changes.schedule_time)
         .bind(changes.enabled)
         .bind(changes.prune)

@@ -205,6 +205,97 @@ async fn test_admin_create_bot_with_path_rules() {
 }
 
 #[tokio::test]
+async fn test_admin_bot_available_buckets_are_scoped_to_owner() {
+    let (app, token, state, _temp) = setup_admin().await;
+    let (uid_a, _, _, _) = helpers::create_test_user(&state.db, UserRole::User, "password123").await;
+    let (uid_b, _, _, _) = helpers::create_test_user(&state.db, UserRole::User, "password123").await;
+
+    let bucket_a = format!("bkt_a_{}", &uuid::Uuid::new_v4().to_string()[..8]);
+    let bucket_b = format!("bkt_b_{}", &uuid::Uuid::new_v4().to_string()[..8]);
+    let a = keystone::db::repos::BucketRepository::create(state.db.pool(), &bucket_a, "/data/a").await.unwrap();
+    let b = keystone::db::repos::BucketRepository::create(state.db.pool(), &bucket_b, "/data/b").await.unwrap();
+
+    let group_a = keystone::db::repos::GroupRepository::create(
+        state.db.pool(),
+        &format!("grp_a_{}", &uuid::Uuid::new_v4().to_string()[..8]),
+    ).await.unwrap();
+    keystone::db::repos::GroupRepository::add_bucket(state.db.pool(), &group_a.id, &a.id, 0).await.unwrap();
+    keystone::db::repos::GroupRepository::add_member(state.db.pool(), &group_a.id, &uid_a.to_string()).await.unwrap();
+
+    let group_b = keystone::db::repos::GroupRepository::create(
+        state.db.pool(),
+        &format!("grp_b_{}", &uuid::Uuid::new_v4().to_string()[..8]),
+    ).await.unwrap();
+    keystone::db::repos::GroupRepository::add_bucket(state.db.pool(), &group_b.id, &b.id, 0).await.unwrap();
+    keystone::db::repos::GroupRepository::add_member(state.db.pool(), &group_b.id, &uid_b.to_string()).await.unwrap();
+
+    for (uid, expected) in [(uid_a, &bucket_a), (uid_b, &bucket_b)] {
+        let resp = helpers::get_auth(
+            &app,
+            &format!("/api/admin/bots/available-buckets?user_id={}", uid),
+            &token,
+        ).await;
+        assert_eq!(resp.status(), 200);
+        let json = helpers::response_json(resp).await;
+        let names: Vec<&str> = json.as_array().unwrap().iter()
+            .map(|bucket| bucket["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec![expected.as_str()]);
+    }
+
+    // With no owner given, the admin only sees buckets accessible to them.
+    let resp = helpers::get_auth(&app, "/api/admin/bots/available-buckets", &token).await;
+    assert_eq!(resp.status(), 200);
+    let json = helpers::response_json(resp).await;
+    assert!(json.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_user_bot_available_buckets_are_own_only() {
+    let (app, token, state, _temp) = setup_user().await;
+    let (uid, _, email, password) = helpers::create_test_user(&state.db, UserRole::User, "password123").await;
+    let user_token = helpers::login_user(&app, &email, &password).await;
+
+    let bucket = format!("bkt_{}", &uuid::Uuid::new_v4().to_string()[..8]);
+    let created = keystone::db::repos::BucketRepository::create(state.db.pool(), &bucket, "/data/own").await.unwrap();
+    let group = keystone::db::repos::GroupRepository::create(
+        state.db.pool(),
+        &format!("grp_{}", &uuid::Uuid::new_v4().to_string()[..8]),
+    ).await.unwrap();
+    keystone::db::repos::GroupRepository::add_bucket(state.db.pool(), &group.id, &created.id, 0).await.unwrap();
+    keystone::db::repos::GroupRepository::add_member(state.db.pool(), &group.id, &uid.to_string()).await.unwrap();
+    keystone::db::repos::GroupRepository::update_permissions(state.db.pool(), &group.id, false, false, true, false)
+        .await
+        .unwrap();
+
+    for url in [
+        "/api/admin/bots/available-buckets".to_string(),
+        format!("/api/admin/bots/available-buckets?user_id={}", uid),
+    ] {
+        let resp = helpers::get_auth(&app, &url, &user_token).await;
+        assert_eq!(resp.status(), 200);
+        let json = helpers::response_json(resp).await;
+        let names: Vec<&str> = json.as_array().unwrap().iter()
+            .map(|bucket| bucket["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec![bucket.as_str()]);
+    }
+
+    // An eligible user cannot ask for another owner's buckets.
+    let (other_uid, _, _, _) = helpers::create_test_user(&state.db, UserRole::User, "password123").await;
+    let resp = helpers::get_auth(
+        &app,
+        &format!("/api/admin/bots/available-buckets?user_id={}", other_uid),
+        &user_token,
+    ).await;
+    assert_eq!(resp.status(), 403);
+
+    // Bot managers without permission still cannot read bucket options.
+    let resp = helpers::get_auth(&app, "/api/admin/bots/available-buckets", &token).await;
+    assert_eq!(resp.status(), 403);
+}
+
+#[tokio::test]
 async fn test_admin_bot_requires_admin_or_permission() {
     let (app, token, _state, _temp) = setup_user().await;
     // Body must pass DTO validation first so the authorization check is what

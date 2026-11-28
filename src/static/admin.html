@@ -228,7 +228,7 @@
                 mirrorJobsLoading: false,
                 showMirrorModal: false,
                 editingMirror: null,
-                mirrorForm: { name: '', source_bucket: '', target_bucket: '', schedule_time: '00:00', enabled: true, prune: false },
+                mirrorForm: { name: '', source_bucket: '', target_bucket: '', target_path: '', schedule_time: '00:00', enabled: true, prune: false },
                 setTab: function(t) {
                     this.tab = t;
                     var url = new URL(window.location);
@@ -360,7 +360,7 @@
                         .catch(function() { self.mirrorJobsLoading = false; });
                 },
                 blankMirror: function() {
-                    return { name: '', source_bucket: '', target_bucket: '', schedule_time: '00:00', enabled: true, prune: false };
+                    return { name: '', source_bucket: '', target_bucket: '', target_path: '', schedule_time: '00:00', enabled: true, prune: false };
                 },
                 openAddMirror: function() {
                     this.editingMirror = null;
@@ -373,6 +373,7 @@
                         name: job.name,
                         source_bucket: job.source_bucket,
                         target_bucket: job.target_bucket,
+                        target_path: job.target_path || '',
                         schedule_time: job.schedule_time,
                         enabled: job.enabled,
                         prune: job.prune
@@ -385,6 +386,7 @@
                         name: f.name,
                         source_bucket: f.source_bucket,
                         target_bucket: f.target_bucket,
+                        target_path: f.target_path || '',
                         schedule_time: f.schedule_time,
                         enabled: !!f.enabled,
                         prune: !!f.prune
@@ -434,6 +436,7 @@
                         name: job.name,
                         source_bucket: job.source_bucket,
                         target_bucket: job.target_bucket,
+                        target_path: job.target_path || '',
                         schedule_time: job.schedule_time,
                         enabled: !job.enabled,
                         prune: job.prune
@@ -1842,7 +1845,7 @@
                 <div x-show="tab==='mirrors'" class="space-y-6">
                     <div class="flex items-center justify-between gap-3">
                         <div>
-                            <p class="text-sm text-gray-500">Scheduled robots that copy every user's files from a source bucket into a target bucket, preserving the folder layout.</p>
+                            <p class="text-sm text-gray-500">Scheduled robots that copy every user's files from a source bucket into a target bucket, preserving the folder layout. An optional target folder places everything under a prefix.</p>
                             <p class="text-xs text-gray-400 mt-1">Runs daily in UTC. Every target link keeps its own physical blob copy in the target bucket.</p>
                         </div>
                         <button x-on:click="openAddMirror()" class="bg-indigo-600 text-white px-4 py-2 rounded-lg text-sm font-medium hover:bg-indigo-700 transition shrink-0">
@@ -1887,6 +1890,12 @@
                                             </template>
                                         </select>
                                     </div>
+                                </div>
+                                <div>
+                                    <label class="block text-sm font-medium text-gray-700 mb-1">Target folder (optional)</label>
+                                    <input type="text" x-model="mirrorForm.target_path" placeholder="./y/"
+                                        class="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500">
+                                    <p class="text-xs text-gray-400 mt-1">Mirrored items go under this folder, e.g. <span class="font-mono">./y/x1</span> for a source folder <span class="font-mono">x1</span>. Leave empty for the bucket root.</p>
                                 </div>
                                 <div>
                                     <label class="block text-sm font-medium text-gray-700 mb-1">Start time (UTC)</label>
@@ -1940,6 +1949,7 @@
                                             <span class="font-mono text-xs" x-text="job.source_bucket"></span>
                                             <span class="text-gray-400 mx-1">→</span>
                                             <span class="font-mono text-xs" x-text="job.target_bucket"></span>
+                                            <div x-show="job.target_path" class="text-xs text-gray-400 mt-1" x-text="'under /' + job.target_path"></div>
                                         </td>
                                         <td class="px-4 py-3 text-gray-600">
                                             <div class="font-mono text-xs" x-text="job.schedule_time + ' UTC'"></div>
