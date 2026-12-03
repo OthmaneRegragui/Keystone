@@ -2272,6 +2272,11 @@ pub async fn create_folder(
 
     let file_count = FolderRepository::count_files(state.db.pool(), folder.id).await?;
     let folder_count = FolderRepository::count_subfolders(state.db.pool(), folder.id).await?;
+    let total_size = FolderRepository::total_size_for_folders(state.db.pool(), &[folder.id])
+        .await?
+        .get(&folder.id.to_string())
+        .copied()
+        .unwrap_or(0);
 
     Ok(Json(FolderDto {
         id: folder.id,
@@ -2281,6 +2286,7 @@ pub async fn create_folder(
         created_at: folder.created_at,
         file_count,
         folder_count,
+        total_size,
         is_shared: false,
         shared_by_username: None,
         shared_at: None,
@@ -2342,18 +2348,21 @@ pub async fn list_folder_contents(
     .await?;
 
     let folder_dtos: Vec<FolderDto> = {
-        // Batch the per-folder counts so listing N subfolders costs 2 queries
-        // total instead of 2N.
+        // Batch the per-folder counts and recursive sizes so listing N subfolders
+        // costs 3 queries total instead of 2N+N.
         let folder_ids: Vec<Uuid> = folders.iter().map(|f| f.id).collect();
         let file_counts =
             FolderRepository::count_files_for_folders(state.db.pool(), &folder_ids).await?;
         let folder_counts =
             FolderRepository::count_subfolders_for_folders(state.db.pool(), &folder_ids).await?;
+        let total_sizes =
+            FolderRepository::total_size_for_folders(state.db.pool(), &folder_ids).await?;
         let mut dtos = Vec::new();
         for f in folders {
             let key = f.id.to_string();
             let file_count = file_counts.get(&key).copied().unwrap_or(0);
             let folder_count = folder_counts.get(&key).copied().unwrap_or(0);
+            let total_size = total_sizes.get(&key).copied().unwrap_or(0);
             dtos.push(FolderDto {
                 id: f.id,
                 name: f.name,
@@ -2362,6 +2371,7 @@ pub async fn list_folder_contents(
                 created_at: f.created_at,
                 file_count,
                 folder_count,
+                total_size,
                 is_shared: false,
                 shared_by_username: None,
                 shared_at: None,

@@ -359,6 +359,42 @@ impl FolderRepository {
         Ok(rows.into_iter().collect())
     }
 
+    /// Compute recursive total size of all non-deleted files contained in each
+    /// folder and its descendant subfolders. Returns a map keyed by folder id.
+    pub async fn total_size_for_folders(
+        pool: &PgPool,
+        folder_ids: &[Uuid],
+    ) -> AppResult<std::collections::HashMap<String, i64>> {
+        if folder_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let ids: Vec<String> = folder_ids.iter().map(|id| id.to_string()).collect();
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            r#"WITH RECURSIVE roots(id) AS (
+                   SELECT UNNEST($1::text[]) AS id
+               ),
+               tree(root_id, id) AS (
+                   SELECT r.id, r.id FROM roots r
+                   UNION ALL
+                   SELECT t.root_id, uf.id
+                   FROM user_folders uf
+                   INNER JOIN tree t ON uf.parent_id = t.id
+                   WHERE uf.deleted_at IS NULL
+               )
+               SELECT t.root_id, COALESCE(SUM(f.size), 0)::bigint AS total_size
+               FROM tree t
+               LEFT JOIN user_files uuf ON uuf.folder_id = t.id AND uuf.deleted_at IS NULL
+               LEFT JOIN files f ON f.id = uuf.file_id
+               GROUP BY t.root_id"#,
+        )
+        .bind(&ids)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to compute folder sizes: {e}")))?;
+
+        Ok(rows.into_iter().collect())
+    }
+
     /// Build the full path for a folder by traversing the parent chain.
     pub async fn get_path(pool: &PgPool, folder_id: Uuid) -> AppResult<Vec<(Uuid, String)>> {
         let mut path = Vec::new();

@@ -1668,10 +1668,11 @@
                     <table class="w-full text-sm">
                         <thead class="sticky top-0 z-10 bg-gray-50 border-b border-gray-200">
                             <tr class="text-left text-gray-500">
-                                <th class="px-4 py-2 font-medium w-[45%]">Name</th>
+                                <th class="px-4 py-2 font-medium w-[38%]">Name</th>
                                 <th class="px-4 py-2 font-medium w-[12%]">Size</th>
-                                <th class="px-4 py-2 font-medium w-[18%] hidden md:table-cell">Type</th>
-                                <th class="px-4 py-2 font-medium w-[15%] hidden md:table-cell">Modified</th>
+                                <th class="px-4 py-2 font-medium w-[14%]">Contain</th>
+                                <th class="px-4 py-2 font-medium w-[14%] hidden md:table-cell">Type</th>
+                                <th class="px-4 py-2 font-medium w-[12%] hidden md:table-cell">Modified</th>
                                 <th class="px-4 py-2 font-medium text-right w-[10%]">Actions</th>
                             </tr>
                         </thead>
@@ -1690,6 +1691,7 @@
                                             <span class="font-medium text-gray-500">..</span>
                                         </div>
                                     </td>
+                                    <td class="px-4 py-2.5 text-gray-400 text-xs">—</td>
                                     <td class="px-4 py-2.5 text-gray-400 text-xs">—</td>
                                     <td class="px-4 py-2.5 text-gray-400 text-xs hidden md:table-cell">Parent</td>
                                     <td class="px-4 py-2.5 text-gray-400 text-xs hidden md:table-cell">—</td>
@@ -1728,7 +1730,8 @@
                                             <svg x-show="folder.is_shared" class="w-3.5 h-3.5 text-indigo-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" title="Shared with others"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8.684 13.342C8.886 12.938 9 12.482 9 12c0-.482-.114-.938-.316-1.342m0 2.684a3 3 0 110-2.684m0 2.684l6.632 3.316m-6.632-6l6.632-3.316m0 0a3 3 0 105.367-2.684 3 3 0 00-5.367 2.684zm0 9.316a3 3 0 105.368 2.684 3 3 0 00-5.368-2.684z"/></svg>
                                         </div>
                                     </td>
-                                    <td class="px-4 py-2.5 text-gray-400 text-xs" x-text="folder.file_count + ' files'"></td>
+                                    <td class="px-4 py-2.5 text-gray-500 text-xs" x-text="fmtBytes(folder.total_size)"></td>
+                                    <td class="px-4 py-2.5 text-gray-500 text-xs" x-text="(folder.file_count || 0) + ' files, ' + (folder.folder_count || 0) + ' folders'"></td>
                                     <td class="px-4 py-2.5 text-gray-400 text-xs hidden md:table-cell">Folder</td>
                                     <td class="px-4 py-2.5 text-gray-400 text-xs hidden md:table-cell" x-text="formatDate(folder.created_at)"></td>
                                     <td class="px-4 py-2.5 text-right">
@@ -1785,6 +1788,7 @@
                                         </div>
                                     </td>
                                     <td class="px-4 py-2.5 text-gray-500 text-xs" x-text="fmtBytes(f.size)"></td>
+                                    <td class="px-4 py-2.5 text-gray-400 text-xs">—</td>
                                     <td class="px-4 py-2.5 text-xs truncate max-w-[200px] hidden md:table-cell"
                                         :class="{
                                             'text-blue-500': fileIcon(f.mime_type) === 'image',
@@ -1873,7 +1877,7 @@
                                         <svg x-show="folder.is_shared" class="w-3 h-3 text-indigo-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" title="Shared with others"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8.684 13.342C8.886 12.938 9 12.482 9 12c0-.482-.114-.938-.316-1.342m0 2.684a3 3 0 110-2.684m0 2.684l6.632 3.316m-6.632-6l6.632-3.316m0 0a3 3 0 105.367-2.684 3 3 0 00-5.367 2.684zm0 9.316a3 3 0 105.368 2.684 3 3 0 00-5.368-2.684z"/></svg>
                                     </div>
                                 </template>
-                                <p class="text-[10px] text-gray-400 mt-0.5" x-text="folder.file_count + ' files'"></p>
+                                <p class="text-[10px] text-gray-400 mt-0.5" x-text="fmtBytes(folder.total_size) + ' · ' + (folder.file_count || 0) + ' files, ' + (folder.folder_count || 0) + ' folders'"></p>
                                 <div class="absolute top-1.5 right-1.5 hidden group-hover:flex items-center gap-0.5"
                                     x-show="currentBucket() && currentBucket().can_upload">
                                     <button x-on:click.stop="startRename(folder.id, 'folder', folder.name)" class="p-1 rounded hover:bg-white text-gray-400 hover:text-indigo-600 transition" title="Rename">

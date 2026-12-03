@@ -153,6 +153,8 @@ pub struct FolderDto {
     pub created_at: DateTime<Utc>,
     pub file_count: i64,
     pub folder_count: i64,
+    /// Recursive total size of all files in this folder and its subfolders.
+    pub total_size: i64,
     /// Whether this folder has been shared with other users.
     pub is_shared: bool,
     /// Username of the sharer (populated when browsing shared folder contents).
