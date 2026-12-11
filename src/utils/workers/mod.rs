@@ -1,3 +1,4 @@
+pub mod backup;
 pub mod cleanup;
 pub mod gc;
 pub mod integrity;

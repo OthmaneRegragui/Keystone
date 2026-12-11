@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod api_key;
 pub mod audit;
+pub mod backup_job;
 pub mod bot;
 pub mod connection;
 pub mod file;
@@ -13,9 +14,12 @@ pub mod storage_path;
 pub mod user;
 pub mod user_file;
 
-pub use admin::{AdminSetting, Bucket, PlatformSettings};
+pub use admin::{
+    AdminSetting, Bucket, PlatformSettings, STORAGE_LAYOUT_BLAKE3, STORAGE_LAYOUT_NATIVE,
+};
 pub use api_key::ApiKey;
 pub use audit::AuditLog;
+pub use backup_job::BackupJob;
 pub use bot::{Bot, BotPathRule, BotRuleStatus};
 pub use connection::Connection;
 pub use file::File;

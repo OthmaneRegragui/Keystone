@@ -78,6 +78,43 @@ impl StorageObjectRepository {
         Ok(rows.into_iter().map(StorageObject::from).collect())
     }
 
+    /// Look up the object registered for a bucket-relative path. Native-layout
+    /// buckets derive a path from the file manager location, so they use this to
+    /// detect a name that is already taken on disk.
+    pub async fn find_by_backend_and_path(
+        pool: &PgPool,
+        backend: &str,
+        storage_path: &str,
+    ) -> AppResult<Option<StorageObject>> {
+        let row = sqlx::query_as::<_, StorageObjectRow>(
+            "SELECT * FROM storage_objects WHERE backend = $1 AND storage_path = $2 LIMIT 1",
+        )
+        .bind(backend)
+        .bind(storage_path)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to query storage object by path: {e}")))?;
+
+        Ok(row.map(StorageObject::from))
+    }
+
+    /// Point an existing object at a new bucket-relative path after the blob was
+    /// moved on the backend.
+    pub async fn update_path(pool: &PgPool, id: Uuid, storage_path: &str) -> AppResult<()> {
+        let affected = sqlx::query("UPDATE storage_objects SET storage_path = $1 WHERE id = $2")
+            .bind(storage_path)
+            .bind(id.to_string())
+            .execute(pool)
+            .await
+            .map_err(|e| AppError::Internal(format!("failed to update storage object path: {e}")))?
+            .rows_affected();
+
+        if affected == 0 {
+            return Err(AppError::NotFound(format!("storage object {id} not found")));
+        }
+        Ok(())
+    }
+
     pub async fn delete(pool: &PgPool, id: Uuid) -> AppResult<bool> {
         let affected = sqlx::query("DELETE FROM storage_objects WHERE id = $1")
             .bind(id.to_string())

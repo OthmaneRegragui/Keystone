@@ -126,6 +126,38 @@ impl FolderRepository {
         Ok(rows.into_iter().map(UserFolder::from).collect())
     }
 
+    /// Find a direct child folder by name, including soft-deleted rows.
+    ///
+    /// The unique index on `(user_id, bucket_name, parent_id, name)` also covers
+    /// trashed folders, so callers that ensure a folder path (imports, backup
+    /// snapshots) must be able to revive the trashed row instead of colliding
+    /// with it.
+    pub async fn find_by_name_including_deleted(
+        pool: &PgPool,
+        user_id: Uuid,
+        bucket_name: &str,
+        parent_id: Option<Uuid>,
+        name: &str,
+    ) -> AppResult<Option<UserFolder>> {
+        let row = sqlx::query_as::<_, FolderRow>(
+            r#"SELECT * FROM user_folders
+               WHERE user_id = $1 AND bucket_name = $2
+                 AND parent_id IS NOT DISTINCT FROM $3
+                 AND name = $4
+               ORDER BY (deleted_at IS NULL) DESC, created_at ASC
+               LIMIT 1"#,
+        )
+        .bind(user_id.to_string())
+        .bind(bucket_name)
+        .bind(parent_id.map(|id| id.to_string()))
+        .bind(name)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to find folder: {e}")))?;
+
+        Ok(row.map(UserFolder::from))
+    }
+
     /// List child folders without user scoping (for shared folder browsing).
     pub async fn list_children_unscoped(
         pool: &PgPool,

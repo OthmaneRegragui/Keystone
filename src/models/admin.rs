@@ -8,6 +8,16 @@ pub struct AdminSetting {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Physical layout used by a bucket.
+///
+/// - [`STORAGE_LAYOUT_BLAKE3`] (the default): blobs are stored content-addressed
+///   under `xx/yy/<blake3-hash>` and identical content is deduplicated.
+/// - [`STORAGE_LAYOUT_NATIVE`]: blobs are stored under
+///   `<username>/<folder path>/<file name>`, mirroring the file manager. This
+///   layout cannot deduplicate content, so every upload writes its own blob.
+pub const STORAGE_LAYOUT_BLAKE3: &str = "blake3";
+pub const STORAGE_LAYOUT_NATIVE: &str = "native";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Bucket {
     pub id: String,
@@ -16,7 +26,16 @@ pub struct Bucket {
     pub is_active: bool,
     pub visible_to_users: bool,
     pub storage_limit: i64,
+    /// One of [`STORAGE_LAYOUT_BLAKE3`] / [`STORAGE_LAYOUT_NATIVE`].
+    pub storage_layout: String,
     pub created_at: DateTime<Utc>,
+}
+
+impl Bucket {
+    /// Whether this bucket stores content-addressed, deduplicated blobs.
+    pub fn uses_blake3(&self) -> bool {
+        self.storage_layout != STORAGE_LAYOUT_NATIVE
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

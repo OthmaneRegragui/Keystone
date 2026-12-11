@@ -116,6 +116,23 @@ pub struct ImportFileResult {
 
 // ─── Import ZIP ───────────────────────────────────────────────
 
+/// Imports restore the content-addressed storage tree, so they only make sense
+/// for buckets that use the BLAKE3 layout. Reject native buckets up front with a
+/// clear error instead of scattering content-addressed blobs into a tree that is
+/// supposed to mirror the file manager.
+async fn require_blake3_bucket(state: &AppState, bucket_name: &str) -> AppResult<()> {
+    let bucket = BucketRepository::find_by_name(state.db.pool(), bucket_name)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("bucket '{}' not found", bucket_name)))?;
+    if !bucket.uses_blake3() {
+        return Err(AppError::Validation(format!(
+            "bucket '{}' uses the native storage layout, which does not support imports",
+            bucket.name
+        )));
+    }
+    Ok(())
+}
+
 pub async fn import_bucket_zip(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
@@ -124,10 +141,8 @@ pub async fn import_bucket_zip(
 ) -> AppResult<Json<ImportResult>> {
     auth.require_admin()?;
 
-    // Verify bucket exists
-    BucketRepository::find_by_name(state.db.pool(), &bucket_name)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("bucket '{}' not found", bucket_name)))?;
+    // Verify bucket exists and can take an import.
+    require_blake3_bucket(&state, &bucket_name).await?;
 
     // Zip-bomb / DoS limits derived from the configured per-upload limit.
     // Computed before reading the upload so the multipart read itself is bounded.
@@ -394,9 +409,7 @@ pub async fn import_bucket_file(
     auth.require_admin()?;
 
     // Verify bucket exists
-    BucketRepository::find_by_name(state.db.pool(), &bucket_name)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("bucket '{}' not found", bucket_name)))?;
+    require_blake3_bucket(&state, &bucket_name).await?;
 
     // Enforce the same per-file size limit as regular uploads, computed before
     // the multipart read so the stream itself is capped.
@@ -524,9 +537,7 @@ pub async fn import_bucket_index(
     // Verify bucket exists (the JSON bucket name is informational; the URL
     // parameter determines the target bucket so backups can be restored
     // across buckets with different names/paths).
-    BucketRepository::find_by_name(state.db.pool(), &bucket_name)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("bucket '{}' not found", bucket_name)))?;
+    require_blake3_bucket(&state, &bucket_name).await?;
 
     if payload.users.len() > MAX_INDEX_USERS {
         return Err(AppError::BadRequest(format!(
@@ -636,14 +647,16 @@ pub async fn import_bucket_index(
             };
 
             // Skip only if this user already has this file linked by the same
-            // name IN THIS BUCKET — a link in another bucket must not prevent
-            // the restore from materialising the file in the target bucket.
-            match UserFileRepository::find_active_in_bucket_by_user_file_and_name(
+            // name IN THIS FOLDER. Uniqueness is per folder, so the same
+            // content+name in another folder (or another bucket) must not block
+            // the restore from materialising the file here.
+            match UserFileRepository::find_active_in_folder_by_user_file_and_name(
                 state.db.pool(),
                 user.id,
                 existing_file.id,
                 &file_dto.name,
                 &bucket_name,
+                folder_id,
             )
             .await
             {
@@ -883,9 +896,7 @@ pub async fn import_bucket_combined(
     auth.require_admin()?;
 
     // Verify bucket exists
-    BucketRepository::find_by_name(state.db.pool(), &bucket_name)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("bucket '{}' not found", bucket_name)))?;
+    require_blake3_bucket(&state, &bucket_name).await?;
 
     // Zip-bomb / DoS limits derived from the configured per-upload limit.
     // Computed before the multipart read so both streams are capped as they arrive.
@@ -1176,9 +1187,9 @@ pub async fn import_bucket_combined(
             };
 
             // Check if this user already has this file linked by the same name in
-            // THIS bucket (a link in another bucket does not block a restore).
-            let already_linked = match UserFileRepository::find_active_in_bucket_by_user_file_and_name(
-                state.db.pool(), user.id, existing_file.id, &file_dto.name, &bucket_name,
+            // THIS FOLDER (a link elsewhere must not block a restore).
+            let already_linked = match UserFileRepository::find_active_in_folder_by_user_file_and_name(
+                state.db.pool(), user.id, existing_file.id, &file_dto.name, &bucket_name, folder_id,
             ).await {
                 Ok(Some(_)) => true,
                 Ok(None) => false,
@@ -1200,8 +1211,8 @@ pub async fn import_bucket_combined(
             // `created_row_id` is set only when we insert a brand-new row, so a
             // later quota failure can roll that row back without a ghost.
             let mut created_row_id = None;
-            let restored_id = match UserFileRepository::find_deleted_by_user_file_and_name(
-                state.db.pool(), user.id, existing_file.id, &file_dto.name,
+            let restored_id = match UserFileRepository::find_deleted_in_folder_by_user_file_and_name(
+                state.db.pool(), user.id, existing_file.id, &file_dto.name, &bucket_name, folder_id,
             ).await {
                 Ok(Some(deleted_uf)) => {
                     let _ = UserFileRepository::restore(state.db.pool(), deleted_uf.id).await;
@@ -1436,34 +1447,38 @@ async fn import_file_data(
         }
 
         // Create user_file entry — handle duplicates.
-        // Uniqueness is now per (user_id, file_id, original_name, bucket_name):
-        // a restored backup may link the same file+name into a different
-        // bucket, so only a matching row IN THIS BUCKET is an idempotent no-op.
-        if let Some(active_uf) = UserFileRepository::find_by_user_and_file(
-            state.db.pool(), user_id, file_id,
-        ).await? {
-            if active_uf.original_name == file_name
-                && active_uf.bucket_name.as_deref() == Some(bucket_name)
-            {
-                // Already linked with the same name in this bucket — the
-                // import is a no-op. Roll back the quota reservation and
-                // ref-count bump taken above so they do not leak without a new
-                // user_file row.
-                let _ = UserRepository::release_storage(
-                    state.db.pool(), user_id, data.len() as i64,
-                )
-                .await;
-                let _ = FileRepository::update_ref_count(
-                    state.db.pool(), file_id, -1,
-                )
-                .await;
-                return Ok(file_id);
-            }
+        // Uniqueness is per (user_id, file_id, original_name, bucket_name,
+        // folder_id): the same content+name in another folder or bucket is a
+        // distinct logical entry, so only a matching row in THIS folder is an
+        // idempotent no-op.
+        if UserFileRepository::find_active_in_folder_by_user_file_and_name(
+            state.db.pool(),
+            user_id,
+            file_id,
+            file_name,
+            bucket_name,
+            folder_id,
+        )
+        .await?
+        .is_some()
+        {
+            // Already linked with the same name in this folder — the import is
+            // a no-op. Roll back the quota reservation and ref-count bump taken
+            // above so they do not leak without a new user_file row.
+            let _ = UserRepository::release_storage(
+                state.db.pool(), user_id, data.len() as i64,
+            )
+            .await;
+            let _ = FileRepository::update_ref_count(
+                state.db.pool(), file_id, -1,
+            )
+            .await;
+            return Ok(file_id);
         }
 
-        // Check for a soft-deleted entry with the same triple — restore it
-        if let Some(deleted_uf) = UserFileRepository::find_deleted_by_user_file_and_name(
-            state.db.pool(), user_id, file_id, file_name,
+        // Check for a soft-deleted entry at the same path — restore it
+        if let Some(deleted_uf) = UserFileRepository::find_deleted_in_folder_by_user_file_and_name(
+            state.db.pool(), user_id, file_id, file_name, bucket_name, folder_id,
         ).await? {
             UserFileRepository::restore(state.db.pool(), deleted_uf.id).await?;
             // Update bucket/folder if changed

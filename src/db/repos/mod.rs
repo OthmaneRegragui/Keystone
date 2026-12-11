@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod api_keys;
 pub mod audit;
+pub mod backup_jobs;
 pub mod bots;
 pub mod buckets;
 pub mod connections;
@@ -17,6 +18,7 @@ pub mod user_files;
 pub use admin::{AdminSettingRepository, BucketRepository, GroupRepository};
 pub use api_keys::ApiKeyRepository;
 pub use audit::AuditLogRepository;
+pub use backup_jobs::BackupJobRepository;
 pub use bots::BotRepository;
 pub use connections::ConnectionRepository;
 pub use files::FileRepository;

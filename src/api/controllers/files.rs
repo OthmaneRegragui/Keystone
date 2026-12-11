@@ -221,6 +221,304 @@ async fn charge_bot_upload(state: &AppState, auth: &AuthUser, bytes: i64) -> App
     Ok(())
 }
 
+// ── Native-layout helpers ────────────────────────────────────
+//
+// A bucket can be configured to mirror the file manager on disk instead of
+// storing content-addressed blobs. Every write below keeps that tree truthful:
+// uploads, renames, moves and copies re-key the physical blob, and a move that
+// crosses buckets materializes the blob in the destination bucket.
+
+/// Read a file's bytes from whichever registered backend holds a copy.
+async fn read_file_bytes(
+    state: &AppState,
+    file_id: Uuid,
+    prefer_bucket: Option<&str>,
+) -> AppResult<bytes::Bytes> {
+    let objects = StorageObjectRepository::find_by_file_id(state.db.pool(), file_id).await?;
+    let storage = state.storage.read().await;
+    let registered = |so: &StorageObject| storage.get(&so.backend).is_some();
+    let object = prefer_bucket
+        .and_then(|bn| objects.iter().find(|so| so.backend == bn && registered(so)))
+        .or_else(|| objects.iter().find(|so| registered(so)))
+        .or_else(|| objects.first())
+        .cloned()
+        .ok_or_else(|| AppError::NotFound("file data not found in storage".into()))?;
+    let backend = storage
+        .get(&object.backend)
+        .ok_or_else(|| AppError::Internal("storage backend not found".into()))?;
+    backend
+        .get(&object.storage_path)
+        .await
+        .map_err(|e| AppError::Storage(e.to_string()))?
+        .ok_or_else(|| AppError::NotFound("file data not found in storage".into()))
+}
+
+/// Best-effort removal of a blob plus its row that was created by the current
+/// request but never linked to a user_file (quota races, early validation
+/// failures). Without this a native row would linger at `ref_count = 1` and
+/// block the path forever.
+async fn discard_unlinked_blob(state: &AppState, file_id: Uuid) {
+    if let Ok(objects) = StorageObjectRepository::find_by_file_id(state.db.pool(), file_id).await {
+        let storage = state.storage.read().await;
+        for obj in objects {
+            if let Some(backend) = storage.get(&obj.backend) {
+                let _ = backend.delete(&obj.storage_path).await;
+            }
+            let _ = StorageObjectRepository::delete(state.db.pool(), obj.id).await;
+        }
+    }
+    let _ = FileRepository::delete(state.db.pool(), file_id).await;
+}
+
+/// Folder chain (root → leaf) names for a folder id.
+async fn folder_chain_names(state: &AppState, folder_id: Option<Uuid>) -> AppResult<Vec<String>> {
+    match folder_id {
+        Some(fid) => Ok(FolderRepository::get_path(state.db.pool(), fid)
+            .await?
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect()),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn is_bucket_native(bucket: &crate::models::Bucket) -> bool {
+    !bucket.uses_blake3()
+}
+
+/// Write `data` at the native key for `file_name` and create its own file row
+/// and storage object. Fails if the path is already taken.
+async fn store_native_file(
+    state: &AppState,
+    bucket_name: &str,
+    username: &str,
+    folder_id: Option<Uuid>,
+    file_name: &str,
+    data: bytes::Bytes,
+    mime_type: Option<&str>,
+) -> AppResult<File> {
+    let folders = folder_chain_names(state, folder_id).await?;
+    let key = crate::storage::layout::native_key(username, &folders, file_name)?;
+
+    let backend = {
+        let storage = state.storage.read().await;
+        storage.get(bucket_name).ok_or_else(|| {
+            AppError::Internal(format!("storage backend '{bucket_name}' not found"))
+        })?
+    };
+
+    let taken =
+        StorageObjectRepository::find_by_backend_and_path(state.db.pool(), bucket_name, &key)
+            .await?
+            .is_some()
+            || backend
+                .exists(&key)
+                .await
+                .map_err(|e| AppError::Storage(e.to_string()))?;
+    if taken {
+        return Err(AppError::FileAlreadyExists(format!(
+            "a file named '{file_name}' already exists in this location"
+        )));
+    }
+
+    backend
+        .put(&key, data.clone())
+        .await
+        .map_err(|e| AppError::Storage(e.to_string()))?;
+
+    let hash = hash_bytes(&data).await;
+    let record = FileRecord::new_native(
+        hash,
+        file_name.to_string(),
+        mime_type.map(|s| s.to_string()),
+        data.len() as i64,
+    );
+    let file = FileRepository::create_native(state.db.pool(), record).await?;
+
+    StorageObjectRepository::create(
+        state.db.pool(),
+        CreateStorageObjectData {
+            file_id: file.id,
+            backend: bucket_name.to_string(),
+            storage_path: key,
+        },
+    )
+    .await?;
+
+    Ok(file)
+}
+
+/// Ensure `bucket_name` holds a content-addressed copy of `data`, returning the
+/// file row to link to. The returned row always carries a reference for the
+/// caller's new/updated link.
+async fn store_dedup_file(
+    state: &AppState,
+    bucket_name: &str,
+    data: &bytes::Bytes,
+    mime_type: Option<&str>,
+) -> AppResult<File> {
+    let hash = hash_bytes(data).await;
+    let (file, created) = crate::api::controllers::admin::imports::ensure_blob_in_backend(
+        state,
+        bucket_name,
+        &hash,
+        data,
+        mime_type,
+    )
+    .await?;
+    if !created {
+        FileRepository::update_ref_count(state.db.pool(), file.id, 1).await?;
+    }
+    Ok(file)
+}
+
+/// Move a native blob from `from` to `to` on a bucket's backend. No-op when the
+/// source is not physically present in this bucket.
+async fn move_native_blob(
+    state: &AppState,
+    bucket_name: &str,
+    from: &str,
+    to: &str,
+) -> AppResult<()> {
+    if from == to {
+        return Ok(());
+    }
+    let object =
+        StorageObjectRepository::find_by_backend_and_path(state.db.pool(), bucket_name, from)
+            .await?;
+    let Some(object) = object else {
+        return Ok(());
+    };
+
+    let backend = {
+        let storage = state.storage.read().await;
+        storage.get(bucket_name).ok_or_else(|| {
+            AppError::Internal(format!("storage backend '{bucket_name}' not found"))
+        })?
+    };
+
+    let taken = StorageObjectRepository::find_by_backend_and_path(state.db.pool(), bucket_name, to)
+        .await?
+        .is_some()
+        || backend
+            .exists(to)
+            .await
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+    if taken {
+        return Err(AppError::FileAlreadyExists(
+            "a file with that name already exists in this location".into(),
+        ));
+    }
+
+    let data = backend
+        .get(from)
+        .await
+        .map_err(|e| AppError::Storage(e.to_string()))?
+        .ok_or_else(|| AppError::NotFound("file data not found in storage".into()))?;
+    backend
+        .put(to, data)
+        .await
+        .map_err(|e| AppError::Storage(e.to_string()))?;
+    let _ = backend.delete(from).await;
+    StorageObjectRepository::update_path(state.db.pool(), object.id, to).await?;
+    Ok(())
+}
+
+/// Re-key every native blob below a folder when the folder itself is renamed or
+/// moved. `old_chain` / `new_chain` are folder-name chains (root → leaf, below
+/// the username) for the folder's old and new locations.
+async fn rekey_native_subtree(
+    state: &AppState,
+    bucket_name: &str,
+    username: &str,
+    old_chain: &[String],
+    new_chain: &[String],
+) -> AppResult<()> {
+    let old_prefix = crate::storage::layout::native_folder_prefix(username, old_chain)?;
+    let new_prefix = crate::storage::layout::native_folder_prefix(username, new_chain)?;
+    if old_prefix == new_prefix {
+        return Ok(());
+    }
+
+    let objects = StorageObjectRepository::list_by_backend(state.db.pool(), bucket_name).await?;
+    for object in objects {
+        if !crate::storage::layout::is_under(&object.storage_path, &old_prefix) {
+            continue;
+        }
+        let Some(to) =
+            crate::storage::layout::rekey(&object.storage_path, &old_prefix, &new_prefix)
+        else {
+            continue;
+        };
+        move_native_blob(state, bucket_name, &object.storage_path, &to).await?;
+    }
+    Ok(())
+}
+
+/// Keep a native bucket's disk tree in sync after a user_file is renamed or
+/// moved. Returns `Some(new_file)` when the link must be repointed at a freshly
+/// materialized row (cross-bucket moves); `None` when the existing row is kept.
+async fn sync_native_location(
+    state: &AppState,
+    user_file: &UserFile,
+    username: &str,
+    target_bucket: &str,
+    target_folder: Option<Uuid>,
+) -> AppResult<Option<File>> {
+    let source_bucket = user_file.bucket_name.clone();
+    let source_native = match source_bucket.as_deref() {
+        Some(name) => BucketRepository::find_by_name(state.db.pool(), name)
+            .await?
+            .map(|b| is_bucket_native(&b))
+            .unwrap_or(false),
+        None => false,
+    };
+    let target = BucketRepository::find_by_name(state.db.pool(), target_bucket)
+        .await?
+        .ok_or_else(|| AppError::Internal(format!("bucket '{target_bucket}' not found")))?;
+    let target_native = is_bucket_native(&target);
+
+    // Nothing physical changes for a pure blake3→blake3 move.
+    if !source_native && !target_native {
+        return Ok(None);
+    }
+
+    if source_bucket.as_deref() == Some(target_bucket) {
+        if !target_native {
+            return Ok(None);
+        }
+        // Same native bucket: relocate the blob within the tree.
+        let old_folders = folder_chain_names(state, user_file.folder_id).await?;
+        let old_key =
+            crate::storage::layout::native_key(username, &old_folders, &user_file.original_name)?;
+        let new_folders = folder_chain_names(state, target_folder).await?;
+        let new_key =
+            crate::storage::layout::native_key(username, &new_folders, &user_file.original_name)?;
+        move_native_blob(state, target_bucket, &old_key, &new_key).await?;
+        return Ok(None);
+    }
+
+    // Cross-bucket: the destination needs its own physical copy, so the link is
+    // repointed at a new file row. The old row's reference is released by the
+    // caller and the GC removes its blob once it reaches zero.
+    let data = read_file_bytes(state, user_file.file_id, source_bucket.as_deref()).await?;
+    let file = if target_native {
+        store_native_file(
+            state,
+            target_bucket,
+            username,
+            target_folder,
+            &user_file.original_name,
+            data,
+            user_file.mime_type.as_deref(),
+        )
+        .await?
+    } else {
+        store_dedup_file(state, target_bucket, &data, user_file.mime_type.as_deref()).await?
+    };
+    Ok(Some(file))
+}
+
 /// Bot folder access check based on the folder's full path. The folder (and
 /// every descendant) is reachable when the bot's path rules cover the path;
 /// unrestricted bots always pass. Prefix matching replaces the old ancestor
@@ -253,7 +551,11 @@ async fn require_bot_folder_access_ancestors(
 /// path + original name, or `/name` at root) is evaluated against the bot's
 /// path rules. Private files (no bucket) are always reachable, matching the
 /// old allow-list behaviour.
-async fn require_bot_file_access(state: &AppState, auth: &AuthUser, uf: &UserFile) -> AppResult<()> {
+async fn require_bot_file_access(
+    state: &AppState,
+    auth: &AuthUser,
+    uf: &UserFile,
+) -> AppResult<()> {
     let Some(bot) = &auth.bot else {
         return Ok(());
     };
@@ -281,6 +583,63 @@ async fn require_bot_file_access(state: &AppState, auth: &AuthUser, uf: &UserFil
     Ok(())
 }
 
+/// What to do when an upload targets a path that already holds a file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConflictMode {
+    /// Keep both: pick `<stem> (2)<ext>`, `<stem> (3)<ext>`, ... (API default).
+    Rename,
+    /// Fail with 409 FILE_ALREADY_EXISTS so the caller can prompt the user.
+    Reject,
+    /// Replace the existing file in place.
+    Overwrite,
+}
+
+/// Split `name` into (stem, extension), treating a leading dot as part of the
+/// stem so `.env` stays intact.
+fn split_name(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(idx) if idx > 0 => (&name[..idx], &name[idx..]),
+        _ => (name, ""),
+    }
+}
+
+/// `<stem> (n)<ext>`: the human-readable auto-rename shape.
+fn suffixed_name(name: &str, n: u32) -> String {
+    let (stem, ext) = split_name(name);
+    format!("{stem} ({n}){ext}")
+}
+
+/// Pick the next name for a renamed upload that is free in this folder.
+async fn next_upload_name(
+    pool: &sqlx::PgPool,
+    user_id: Uuid,
+    bucket_name: &str,
+    folder_id: Option<Uuid>,
+    requested: &str,
+    counter: &mut u32,
+) -> AppResult<String> {
+    loop {
+        if *counter > 10_000 {
+            return Err(AppError::Internal(
+                "could not generate a unique file name".into(),
+            ));
+        }
+        let candidate = suffixed_name(requested, *counter);
+        *counter += 1;
+        if !UserFileRepository::name_taken_in_folder(
+            pool,
+            user_id,
+            bucket_name,
+            folder_id,
+            &candidate,
+        )
+        .await?
+        {
+            return Ok(candidate);
+        }
+    }
+}
+
 /// Upload a file. Content-addressed deduplication is applied:
 /// - If the same content (blake3 hash) already exists on the backend, only a new
 ///   user_files entry is created (no duplicate blob stored).
@@ -303,7 +662,8 @@ pub async fn upload(
     let mut data: Option<bytes::Bytes> = None;
     let mut bucket_name: Option<String> = None;
     let mut folder_id: Option<String> = None;
-    let mut overwrite = false;
+    let mut conflict_mode = ConflictMode::Rename;
+    let mut overwrite_flag = false;
     let mut field_count = 0usize;
 
     while let Some(mut field) = multipart
@@ -348,16 +708,35 @@ pub async fn upload(
             "overwrite" => {
                 let val = read_field_text(&mut field).await?;
                 if val == "true" {
-                    overwrite = true;
+                    overwrite_flag = true;
                 }
+            }
+            "on_conflict" => {
+                // `rename` (default) keeps both files, `reject` returns 409 so
+                // an interactive client can prompt, `overwrite` replaces.
+                conflict_mode = match read_field_text(&mut field)
+                    .await?
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "reject" | "ask" => ConflictMode::Reject,
+                    "overwrite" | "replace" => ConflictMode::Overwrite,
+                    _ => ConflictMode::Rename,
+                };
             }
             _ => {} // unknown fields are ignored for forward compatibility
         }
     }
 
-    let original_name = original_name
+    // The legacy boolean wins regardless of field order.
+    if overwrite_flag {
+        conflict_mode = ConflictMode::Overwrite;
+    }
+
+    let mut original_name = original_name
         .ok_or_else(|| AppError::BadRequest("missing filename".into()))?;
-    let original_name = original_name.trim().to_string();
+    original_name = original_name.trim().to_string();
     validate_component_name(&original_name)
         .map_err(|e| AppError::BadRequest(format!("invalid file name: {e}")))?;
     let data = data
@@ -381,22 +760,28 @@ pub async fn upload(
     let backend_name = if let Some(ref bucket) = bucket_name {
         match accessible.iter().find(|b| &b.name == bucket) {
             Some(b) if b.can_upload => bucket.clone(),
-            Some(_) => return Err(AppError::Forbidden(format!(
-                "upload not permitted for bucket '{}'",
-                bucket
-            ))),
-            None => return Err(AppError::Forbidden(format!(
-                "bucket '{}' not accessible",
-                bucket
-            ))),
+            Some(_) => {
+                return Err(AppError::Forbidden(format!(
+                    "upload not permitted for bucket '{}'",
+                    bucket
+                )))
+            }
+            None => {
+                return Err(AppError::Forbidden(format!(
+                    "bucket '{}' not accessible",
+                    bucket
+                )))
+            }
         }
     } else {
         // No bucket specified — use the user's first accessible bucket
         match accessible.iter().find(|b| b.can_upload) {
             Some(b) => b.name.clone(),
-            None => return Err(AppError::Forbidden(
-                "no accessible bucket with upload permission".into(),
-            )),
+            None => {
+                return Err(AppError::Forbidden(
+                    "no accessible bucket with upload permission".into(),
+                ))
+            }
         }
     };
 
@@ -406,51 +791,16 @@ pub async fn upload(
 
     let backend = {
         let storage = state.storage.read().await;
-        storage
-            .get(&backend_name)
-            .ok_or_else(|| AppError::Internal(format!("storage backend '{}' not found", backend_name)))?
-    };
-    let hash = hash_bytes(&data).await;
-
-    // Check if a physical file with this hash already exists (deduplication).
-    // NOTE: we do NOT increment ref_count here — that only happens after the
-    // duplicate check below, when a new user_files entry will actually be
-    // created (an overwrite must not bump the physical file's ref_count).
-    let existing_physical = FileRepository::find_by_hash(state.db.pool(), &hash).await?;
-
-    let file = if let Some(ref existing) = existing_physical {
-        existing.clone()
-    } else {
-        // New (to us) content - store the blob and create the physical record.
-        let storage_key = format!("{}/{}/{}", &hash[..2], &hash[2..4], &hash);
-        backend
-            .put(&storage_key, data.clone())
-            .await
-            .map_err(|e| AppError::Storage(e.to_string()))?;
-
-        let record = FileRecord::new(hash.clone(), storage_key.clone(), mime_type.clone(), data.len() as i64);
-        let record_id = record.id;
-        let file = FileRepository::create(state.db.pool(), record).await?;
-
-        // If a concurrent upload created the same physical file first, our
-        // insert was a no-op and this is effectively a dedup hit: account the
-        // new reference exactly like the `existing_physical` branch below.
-        if file.id != record_id {
-            FileRepository::update_ref_count(state.db.pool(), file.id, 1).await?;
-        }
-
-        let storage_data = CreateStorageObjectData {
-            file_id: file.id,
-            backend: backend_name.clone(),
-            storage_path: storage_key,
-        };
-        StorageObjectRepository::create(state.db.pool(), storage_data).await?;
-        file
+        storage.get(&backend_name).ok_or_else(|| {
+            AppError::Internal(format!("storage backend '{}' not found", backend_name))
+        })?
     };
 
-    // Validate folder_id if provided: it must belong to the user and to the
-    // bucket the file is actually being stored in (backend_name), so a file can
-    // never end up "inside" a folder that belongs to a different bucket.
+    // Validate folder_id if provided *before* writing anything: the native
+    // layout derives the on-disk path from the folder chain, so the folder must
+    // be resolved first. It must belong to the user and to the bucket the file
+    // is actually being stored in (backend_name), so a file can never end up
+    // "inside" a folder that belongs to a different bucket.
     let resolved_folder_id = if let Some(ref fid) = folder_id {
         let uuid = Uuid::parse_str(fid)
             .map_err(|_| AppError::BadRequest("invalid folder_id".into()))?;
@@ -481,52 +831,271 @@ pub async fn upload(
         }
     }
 
-    // Pre-insert duplicate check: if the user already has an ACTIVE user_files
-    // row for (user_id, file_id, original_name), the unique index
-    // `idx_user_files_user_file` would reject a second insert. Surface a clean
-    // 409 instead of a raw 500 — unless the client explicitly requests an
-    // overwrite, in which case we reuse the existing row.
-    if let Some(existing_uf) = UserFileRepository::find_active_by_user_file_and_name(
-        state.db.pool(),
-        auth_user.user_id,
-        file.id,
-        &original_name,
-    )
-    .await?
-    {
-        if !overwrite {
-            return Err(AppError::FileAlreadyExists(format!(
-                "a file named '{original_name}' already exists in this location"
-            )));
-        }
+    // The physical layout is a property of the bucket. Native buckets mirror the
+    // file manager on disk and never deduplicate.
+    let bucket = BucketRepository::find_by_name(state.db.pool(), &backend_name)
+        .await?
+        .ok_or_else(|| AppError::Internal(format!("bucket '{}' not found", backend_name)))?;
+    let native_layout = !bucket.uses_blake3();
 
-        // Overwrite: keep the same row, just move it to the new bucket/folder.
-        // No new user_files row, no storage_used bump, no ref_count bump.
-        // If no bucket was specified, the row keeps its current bucket rather
-        // than being cleared to NULL.
-        let target_bucket = bucket_name.clone().or(existing_uf.bucket_name.clone());
-        UserFileRepository::update_bucket_and_folder(
-            state.db.pool(),
-            existing_uf.id,
-            target_bucket,
-            resolved_folder_id,
-        )
-        .await?;
-        if let Some(ref mime) = mime_type {
-            if existing_uf.mime_type.as_deref() != Some(mime.as_str()) {
-                UserFileRepository::update_mime_type(state.db.pool(), existing_uf.id, mime).await?;
+    let hash = hash_bytes(&data).await;
+
+    // Folder chain (root → leaf) is needed to build the native storage key.
+    let folder_names: Vec<String> = match resolved_folder_id {
+        Some(fid) => FolderRepository::get_path(state.db.pool(), fid)
+            .await?
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect(),
+        None => Vec::new(),
+    };
+
+    // `existing_physical` is set only for a dedup hit (or a native overwrite of
+    // a row whose link must be re-counted). It also gates the best-effort
+    // cleanup below: an overwrite replaces a blob that already belonged to
+    // another row and must never be removed if a later step of this request
+    // fails.
+    let mut existing_physical: Option<File> = None;
+    let mut duplicate = false;
+
+    let (file, storage_key) = if native_layout {
+        // A native bucket stores at the human-readable path, so a name conflict
+        // is a real disk collision. Resolve it per `on_conflict`: rename until a
+        // free path is found, reject with 409, or replace the blob in place.
+        let requested_name = original_name.clone();
+        let mut rename_counter = 2u32;
+        loop {
+            let key = crate::storage::layout::native_key(
+                &auth_user.username,
+                &folder_names,
+                &original_name,
+            )?;
+            let existing_obj = StorageObjectRepository::find_by_backend_and_path(
+                state.db.pool(),
+                &backend_name,
+                &key,
+            )
+            .await?;
+
+            // Resolve the object's owning row. A storage object without a `files`
+            // row is an orphan left by an interrupted cleanup; drop the record and
+            // treat the path as free.
+            let existing_obj = match existing_obj {
+                Some(obj) => match FileRepository::find_by_id(state.db.pool(), obj.file_id).await?
+                {
+                    Some(owner) => Some((obj, owner)),
+                    None => {
+                        let _ = StorageObjectRepository::delete(state.db.pool(), obj.id).await;
+                        None
+                    }
+                },
+                None => None,
+            };
+
+            match existing_obj {
+                Some((obj, owner)) => {
+                    // A soft-deleted file's row can linger until the GC runs. Its
+                    // blob is still on disk, so treat a name whose owner has no live
+                    // references like a free name rather than blocking the re-upload.
+                    let stale = owner.ref_count <= 0;
+                    if stale || conflict_mode == ConflictMode::Overwrite {
+                        // Overwrite the blob in place and refresh its owning row.
+                        backend
+                            .put(&key, data.clone())
+                            .await
+                            .map_err(|e| AppError::Storage(e.to_string()))?;
+                        FileRepository::update_content(
+                            state.db.pool(),
+                            obj.file_id,
+                            &hash,
+                            &original_name,
+                            mime_type.as_deref(),
+                            data.len() as i64,
+                        )
+                        .await?;
+                        let file = FileRepository::find_by_id(state.db.pool(), obj.file_id)
+                            .await?
+                            .ok_or_else(|| AppError::Internal("native file row vanished".into()))?;
+                        duplicate = true;
+                        // If the overwritten row's user link no longer exists, the
+                        // new link created below must take a reference again.
+                        existing_physical = Some(file.clone());
+                        break (file, key);
+                    }
+                    if conflict_mode == ConflictMode::Reject {
+                        return Err(AppError::FileAlreadyExists(format!(
+                            "a file named '{original_name}' already exists in this location"
+                        )));
+                    }
+                    // Rename: keep both, under the next free name.
+                    original_name = next_upload_name(
+                        state.db.pool(),
+                        auth_user.user_id,
+                        &backend_name,
+                        resolved_folder_id,
+                        &requested_name,
+                        &mut rename_counter,
+                    )
+                    .await?;
+                }
+                None => {
+                    // A directory left behind by an emptied folder can sit at this
+                    // exact path; treat it as an occupied name.
+                    let taken = backend
+                        .exists(&key)
+                        .await
+                        .map_err(|e| AppError::Storage(e.to_string()))?;
+                    if taken {
+                        if conflict_mode != ConflictMode::Rename {
+                            return Err(AppError::FileAlreadyExists(format!(
+                                "a file named '{original_name}' already exists in this location"
+                            )));
+                        }
+                        original_name = next_upload_name(
+                            state.db.pool(),
+                            auth_user.user_id,
+                            &backend_name,
+                            resolved_folder_id,
+                            &requested_name,
+                            &mut rename_counter,
+                        )
+                        .await?;
+                        continue;
+                    }
+                    backend
+                        .put(&key, data.clone())
+                        .await
+                        .map_err(|e| AppError::Storage(e.to_string()))?;
+
+                    let record = FileRecord::new_native(
+                        hash.clone(),
+                        original_name.clone(),
+                        mime_type.clone(),
+                        data.len() as i64,
+                    );
+                    let file = FileRepository::create_native(state.db.pool(), record).await?;
+
+                    let storage_data = CreateStorageObjectData {
+                        file_id: file.id,
+                        backend: backend_name.clone(),
+                        storage_path: key.clone(),
+                    };
+                    StorageObjectRepository::create(state.db.pool(), storage_data).await?;
+                    break (file, key);
+                }
             }
         }
-        let user_file = UserFileRepository::find_by_id(state.db.pool(), existing_uf.id)
-            .await?
-            .ok_or_else(|| AppError::Internal("user_file not found after update".to_string()))?;
+    } else {
+        // Check if a physical file with this hash already exists (deduplication).
+        // NOTE: we do NOT increment ref_count here — that only happens after the
+        // duplicate check below, when a new user_files entry will actually be
+        // created (an overwrite must not bump the physical file's ref_count).
+        existing_physical = FileRepository::find_by_hash(state.db.pool(), &hash).await?;
+        duplicate = existing_physical.is_some();
 
-        charge_bot_upload(&state, &auth_user, data.len() as i64).await?;
+        let key = crate::storage::layout::blake3_key(&hash)?;
+        let file = if let Some(ref existing) = existing_physical {
+            existing.clone()
+        } else {
+            // New (to us) content - store the blob and create the physical record.
+            backend
+                .put(&key, data.clone())
+                .await
+                .map_err(|e| AppError::Storage(e.to_string()))?;
 
-        return Ok(Json(UploadResponse {
-            file: file_dto_from_user_file(&user_file, &file),
-            duplicate: true,
-        }));
+            let record = FileRecord::new(
+                hash.clone(),
+                key.clone(),
+                mime_type.clone(),
+                data.len() as i64,
+            );
+            let record_id = record.id;
+            let file = FileRepository::create(state.db.pool(), record).await?;
+
+            // If a concurrent upload created the same physical file first, our
+            // insert was a no-op and this is effectively a dedup hit: account the
+            // new reference exactly like the `existing_physical` branch below.
+            if file.id != record_id {
+                FileRepository::update_ref_count(state.db.pool(), file.id, 1).await?;
+            }
+
+            let storage_data = CreateStorageObjectData {
+                file_id: file.id,
+                backend: backend_name.clone(),
+                storage_path: key.clone(),
+            };
+            StorageObjectRepository::create(state.db.pool(), storage_data).await?;
+            file
+        };
+        (file, key)
+    };
+
+    // Pre-insert duplicate check: a user cannot have two ACTIVE user_files rows
+    // for the same content+name in the SAME folder (the unique index
+    // `idx_user_files_user_file` now includes the folder). The same content in
+    // another folder is legitimate deduplication and uploads directly.
+    if let Some(existing_uf) =
+        UserFileRepository::find_active_in_folder_by_user_file_and_name(
+            state.db.pool(),
+            auth_user.user_id,
+            file.id,
+            &original_name,
+            &backend_name,
+            resolved_folder_id,
+        )
+        .await?
+    {
+        match conflict_mode {
+            ConflictMode::Reject => {
+                return Err(AppError::FileAlreadyExists(format!(
+                    "a file named '{original_name}' already exists in this location"
+                )));
+            }
+            ConflictMode::Rename => {
+                let mut rename_counter = 2u32;
+                original_name = next_upload_name(
+                    state.db.pool(),
+                    auth_user.user_id,
+                    &backend_name,
+                    resolved_folder_id,
+                    &original_name,
+                    &mut rename_counter,
+                )
+                .await?;
+            }
+            ConflictMode::Overwrite => {
+                // Overwrite: keep the same row, just move it to the new bucket/folder.
+                // No new user_files row, no storage_used bump, no ref_count bump.
+                // If no bucket was specified, the row keeps its current bucket rather
+                // than being cleared to NULL.
+                let target_bucket = bucket_name.clone().or(existing_uf.bucket_name.clone());
+                UserFileRepository::update_bucket_and_folder(
+                    state.db.pool(),
+                    existing_uf.id,
+                    target_bucket,
+                    resolved_folder_id,
+                )
+                .await?;
+                if let Some(ref mime) = mime_type {
+                    if existing_uf.mime_type.as_deref() != Some(mime.as_str()) {
+                        UserFileRepository::update_mime_type(state.db.pool(), existing_uf.id, mime)
+                            .await?;
+                    }
+                }
+                let user_file = UserFileRepository::find_by_id(state.db.pool(), existing_uf.id)
+                    .await?
+                    .ok_or_else(|| {
+                        AppError::Internal("user_file not found after update".to_string())
+                    })?;
+
+                charge_bot_upload(&state, &auth_user, data.len() as i64).await?;
+
+                return Ok(Json(UploadResponse {
+                    file: file_dto_from_user_file(&user_file, &file),
+                    duplicate: true,
+                }));
+            }
+        }
     }
 
     // A new user_files reference will be created below (fresh row or restore of
@@ -540,6 +1109,9 @@ pub async fn upload(
         )
         .await?;
         if !bucket_limit_allows(acl, bucket_used, data.len() as i64) {
+            if existing_physical.is_none() {
+                discard_unlinked_blob(&state, file.id).await;
+            }
             return Err(AppError::BadRequest(format!(
                 "bucket '{}' storage limit exceeded (limit: {} bytes)",
                 backend_name, acl.user_storage_limit
@@ -549,13 +1121,12 @@ pub async fn upload(
 
     // Charge quota atomically BEFORE creating user_files/ref_count so we don't
     // leave stored files uncharged on failure (prevents disk exhaustion).
-    if !UserRepository::charge_storage(
-        state.db.pool(),
-        auth_user.user_id,
-        data.len() as i64,
-    )
-    .await?
+    if !UserRepository::charge_storage(state.db.pool(), auth_user.user_id, data.len() as i64)
+        .await?
     {
+        if existing_physical.is_none() {
+            discard_unlinked_blob(&state, file.id).await;
+        }
         return Err(AppError::BadRequest("storage quota exceeded".into()));
     }
 
@@ -563,7 +1134,12 @@ pub async fn upload(
     // ref_count may be incremented (dedup path).
     if let Some(ref existing) = existing_physical {
         if let Err(e) = FileRepository::update_ref_count(state.db.pool(), existing.id, 1).await {
-            let _ = UserRepository::release_storage(state.db.pool(), auth_user.user_id, data.len() as i64).await;
+            let _ = UserRepository::release_storage(
+                state.db.pool(),
+                auth_user.user_id,
+                data.len() as i64,
+            )
+            .await;
             return Err(e);
         }
     }
@@ -571,11 +1147,13 @@ pub async fn upload(
     // Create a user_files entry so this user has their own reference to the file.
     // Check for soft-deleted row with the same key first — restore it instead of inserting.
     let user_file_res = async {
-        if let Some(deleted_uf) = UserFileRepository::find_deleted_by_user_file_and_name(
+        if let Some(deleted_uf) = UserFileRepository::find_deleted_in_folder_by_user_file_and_name(
             state.db.pool(),
             auth_user.user_id,
             file.id,
             &original_name,
+            &backend_name,
+            resolved_folder_id,
         ).await? {
             // Restore the soft-deleted entry. If no bucket was specified, keep the
             // row's previous bucket rather than clearing it to NULL.
@@ -603,8 +1181,13 @@ pub async fn upload(
         } else {
             // New row. Record the effective bucket (explicit or defaulted) so the
             // file is correctly attributed for access checks and bucket limits.
-            let mut user_file_record =
-                UserFileRecord::new(auth_user.user_id, file.id, original_name, mime_type.clone(), Some(backend_name));
+            let mut user_file_record = UserFileRecord::new(
+                auth_user.user_id,
+                file.id,
+                original_name,
+                mime_type.clone(),
+                Some(backend_name),
+            );
             user_file_record.folder_id = resolved_folder_id;
             UserFileRepository::create(state.db.pool(), user_file_record).await
         }
@@ -613,13 +1196,17 @@ pub async fn upload(
     let user_file = match user_file_res {
         Ok(uf) => uf,
         Err(e) => {
-            let _ = UserRepository::release_storage(state.db.pool(), auth_user.user_id, data.len() as i64).await;
+            let _ = UserRepository::release_storage(
+                state.db.pool(),
+                auth_user.user_id,
+                data.len() as i64,
+            )
+            .await;
             if let Some(ref existing) = existing_physical {
                 let _ = FileRepository::update_ref_count(state.db.pool(), existing.id, -1).await;
             }
             // Best-effort cleanup if we created a brand new physical file in this request
             if existing_physical.is_none() {
-                let storage_key = format!("{}/{}/{}", &hash[..2], &hash[2..4], &hash);
                 let _ = backend.delete(&storage_key).await;
                 // Try to remove storage objects for this file
                 let sos = StorageObjectRepository::find_by_file_id(state.db.pool(), file.id).await.ok();
@@ -639,7 +1226,6 @@ pub async fn upload(
         if let Some(ref existing) = existing_physical {
             let _ = FileRepository::update_ref_count(state.db.pool(), existing.id, -1).await;
         } else {
-            let storage_key = format!("{}/{}/{}", &hash[..2], &hash[2..4], &hash);
             let _ = backend.delete(&storage_key).await;
             let sos = StorageObjectRepository::find_by_file_id(state.db.pool(), file.id).await.ok();
             if let Some(sos) = sos {
@@ -655,7 +1241,7 @@ pub async fn upload(
 
     Ok(Json(UploadResponse {
         file: file_dto_from_user_file(&user_file, &file),
-        duplicate: existing_physical.is_some(),
+        duplicate,
     }))
 }
 
@@ -692,11 +1278,30 @@ pub async fn list_files(
         Some(search_owned.as_str())
     };
     let bucket = params.bucket.as_deref();
-    let folder_id = params.folder_id.as_deref().and_then(|s| Uuid::parse_str(s).ok());
-    let user_files_with_meta =
-        UserFileRepository::list_by_user(state.db.pool(), auth_user.user_id, offset, limit, search, bucket, folder_id, auth_user.bot.as_ref()).await?;
-    let total =
-        UserFileRepository::count_by_user(state.db.pool(), auth_user.user_id, search, bucket, folder_id, auth_user.bot.as_ref()).await?;
+    let folder_id = params
+        .folder_id
+        .as_deref()
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let user_files_with_meta = UserFileRepository::list_by_user(
+        state.db.pool(),
+        auth_user.user_id,
+        offset,
+        limit,
+        search,
+        bucket,
+        folder_id,
+        auth_user.bot.as_ref(),
+    )
+    .await?;
+    let total = UserFileRepository::count_by_user(
+        state.db.pool(),
+        auth_user.user_id,
+        search,
+        bucket,
+        folder_id,
+        auth_user.bot.as_ref(),
+    )
+    .await?;
 
     let files: Vec<FileDto> = user_files_with_meta
         .into_iter()
@@ -803,7 +1408,11 @@ async fn serve_file(
         user_file
             .bucket_name
             .as_deref()
-            .and_then(|bn| storage_objects.iter().find(|so| so.backend == bn && registered(so)))
+            .and_then(|bn| {
+                storage_objects
+                    .iter()
+                    .find(|so| so.backend == bn && registered(so))
+            })
             .or_else(|| storage_objects.iter().find(|so| registered(so)))
             .or_else(|| storage_objects.first())
             .cloned()
@@ -991,7 +1600,11 @@ pub async fn verify_file(
         user_file
             .bucket_name
             .as_deref()
-            .and_then(|bn| storage_objects.iter().find(|so| so.backend == bn && registered(so)))
+            .and_then(|bn| {
+                storage_objects
+                    .iter()
+                    .find(|so| so.backend == bn && registered(so))
+            })
             .or_else(|| storage_objects.iter().find(|so| registered(so)))
             .or_else(|| storage_objects.first())
             .cloned()
@@ -1030,11 +1643,9 @@ pub async fn list_user_buckets(
 ) -> AppResult<Json<Vec<UserBucketDto>>> {
     auth_user.require_scope("files:read")?;
     auth_user.require_bot_capability(BotCapability::List)?;
-    let buckets = BucketRepository::list_accessible_to_user(
-        state.db.pool(),
-        &auth_user.user_id.to_string(),
-    )
-    .await?;
+    let buckets =
+        BucketRepository::list_accessible_to_user(state.db.pool(), &auth_user.user_id.to_string())
+            .await?;
 
     // A bot only sees the buckets its rules allow it to operate in (a bucket
     // with no rules is always allowed).
@@ -1093,14 +1704,16 @@ pub async fn rename_file(
     }
 
     // Pre-check the unique index `idx_user_files_user_file
-    // (user_id, file_id, original_name)`: renaming to a name that already
-    // exists for the same content (possible after upload dedup) would otherwise
-    // surface as a raw 500 from the constraint violation.
-    if UserFileRepository::find_active_by_user_file_and_name(
+    // (user_id, file_id, original_name, bucket, folder)`: renaming to a name
+    // that already exists for the same content in this folder (possible after
+    // upload dedup) would otherwise surface as a raw 500.
+    if UserFileRepository::find_active_in_folder_by_user_file_and_name(
         state.db.pool(),
         auth_user.user_id,
         user_file.file_id,
         &name,
+        user_file.bucket_name.as_deref().unwrap_or_default(),
+        user_file.folder_id,
     )
     .await?
     .is_some()
@@ -1108,6 +1721,23 @@ pub async fn rename_file(
         return Err(AppError::FileAlreadyExists(format!(
             "a file named '{name}' already exists in this location"
         )));
+    }
+
+    // Native buckets mirror the file manager on disk, so rename the blob too.
+    if let Some(ref bucket_name) = user_file.bucket_name {
+        if let Some(bucket) = BucketRepository::find_by_name(state.db.pool(), bucket_name).await? {
+            if is_bucket_native(&bucket) {
+                let folders = folder_chain_names(&state, user_file.folder_id).await?;
+                let old_key = crate::storage::layout::native_key(
+                    &auth_user.username,
+                    &folders,
+                    &user_file.original_name,
+                )?;
+                let new_key =
+                    crate::storage::layout::native_key(&auth_user.username, &folders, &name)?;
+                move_native_blob(&state, bucket_name, &old_key, &new_key).await?;
+            }
+        }
     }
 
     UserFileRepository::update_name(state.db.pool(), user_file.id, &name).await?;
@@ -1192,24 +1822,55 @@ pub async fn move_file(
         }
     }
 
-    UserFileRepository::update_bucket_and_folder(
-        state.db.pool(),
-        user_file.id,
-        target_bucket,
-        body.folder_id,
-    )
-    .await?;
+    let effective_target = target_bucket
+        .clone()
+        .or_else(|| user_file.bucket_name.clone());
+    let repointed = match effective_target.as_deref() {
+        Some(target) => {
+            sync_native_location(
+                &state,
+                &user_file,
+                &auth_user.username,
+                target,
+                body.folder_id,
+            )
+            .await?
+        }
+        None => None,
+    };
+
+    match repointed {
+        Some(ref new_file) => {
+            UserFileRepository::update_bucket_folder_and_file(
+                state.db.pool(),
+                user_file.id,
+                target_bucket.clone(),
+                body.folder_id,
+                new_file.id,
+            )
+            .await?;
+            // The old row lost this link; the GC removes its blob once the last
+            // reference is gone.
+            let _ = FileRepository::update_ref_count(state.db.pool(), user_file.file_id, -1).await;
+        }
+        None => {
+            UserFileRepository::update_bucket_and_folder(
+                state.db.pool(),
+                user_file.id,
+                target_bucket,
+                body.folder_id,
+            )
+            .await?;
+        }
+    }
 
     // Folder shares materialise a per-file row when the folder is shared, so a
     // file moved out of a shared folder would otherwise keep the recipient's
     // access. Revoke the file's shares; a file that stays inside a shared folder
     // keeps working access via the ancestor-folder check in
     // `sharing::download_shared_file`.
-    let _ = ShareRepository::delete_by_user_file_ids(
-        state.db.pool(),
-        &[user_file.id.to_string()],
-    )
-    .await;
+    let _ = ShareRepository::delete_by_user_file_ids(state.db.pool(), &[user_file.id.to_string()])
+        .await;
 
     Ok(Json(MessageResponse {
         message: "file moved".into(),
@@ -1230,14 +1891,12 @@ async fn available_copy_name(
     let mut name = format!("{base} - Copy");
     let mut n = 2u32;
     loop {
-        let active = UserFileRepository::find_active_by_user_file_and_name(
-            pool, user_id, file_id, &name,
-        )
-        .await?;
-        let deleted = UserFileRepository::find_deleted_by_user_file_and_name(
-            pool, user_id, file_id, &name,
-        )
-        .await?;
+        let active =
+            UserFileRepository::find_active_by_user_file_and_name(pool, user_id, file_id, &name)
+                .await?;
+        let deleted =
+            UserFileRepository::find_deleted_by_user_file_and_name(pool, user_id, file_id, &name)
+                .await?;
         if active.is_none() && deleted.is_none() {
             return Ok(name);
         }
@@ -1249,6 +1908,94 @@ async fn available_copy_name(
             ));
         }
     }
+}
+
+/// Resolve the name for a copy of `source` and, when the target bucket uses the
+/// native layout, materialize a physical copy at that name. Returns
+/// `(copy_name, file_id_to_link, materialized)`.
+async fn prepare_copy(
+    state: &AppState,
+    username: &str,
+    source: &UserFile,
+    target_bucket: &str,
+    target_folder: Option<Uuid>,
+) -> AppResult<(String, Uuid, bool)> {
+    let mut copy_name = available_copy_name(
+        state.db.pool(),
+        source.user_id,
+        source.file_id,
+        &source.original_name,
+    )
+    .await?;
+    validate_component_name(&copy_name).map_err(|e| {
+        AppError::BadRequest(format!("cannot copy: the copy name would be invalid: {e}"))
+    })?;
+
+    let target = BucketRepository::find_by_name(state.db.pool(), target_bucket)
+        .await?
+        .ok_or_else(|| AppError::Internal(format!("bucket '{target_bucket}' not found")))?;
+    if !is_bucket_native(&target) {
+        return Ok((copy_name, source.file_id, false));
+    }
+
+    // Every native copy is its own physical file, so pick a name free on disk.
+    let folders = folder_chain_names(state, target_folder).await?;
+    let backend = {
+        let storage = state.storage.read().await;
+        storage.get(target_bucket).ok_or_else(|| {
+            AppError::Internal(format!("storage backend '{target_bucket}' not found"))
+        })?
+    };
+    let mut n = 2u32;
+    loop {
+        let key = crate::storage::layout::native_key(username, &folders, &copy_name)?;
+        let taken =
+            StorageObjectRepository::find_by_backend_and_path(state.db.pool(), target_bucket, &key)
+                .await?
+                .is_some()
+                || backend
+                    .exists(&key)
+                    .await
+                    .map_err(|e| AppError::Storage(e.to_string()))?;
+        if !taken {
+            break;
+        }
+        copy_name = format!("{} - Copy ({n})", source.original_name);
+        n += 1;
+        if n > 1000 {
+            return Err(AppError::Internal(
+                "could not generate a unique copy name".into(),
+            ));
+        }
+    }
+
+    let data = read_file_bytes(state, source.file_id, source.bucket_name.as_deref()).await?;
+    let file = store_native_file(
+        state,
+        target_bucket,
+        username,
+        target_folder,
+        &copy_name,
+        data,
+        source.mime_type.as_deref(),
+    )
+    .await?;
+    Ok((copy_name, file.id, true))
+}
+
+/// Best-effort removal of a newly materialized file whose link could not be
+/// created (quota race, unique violation, …).
+async fn discard_materialized_file(state: &AppState, file_id: Uuid) {
+    if let Ok(objects) = StorageObjectRepository::find_by_file_id(state.db.pool(), file_id).await {
+        let storage = state.storage.read().await;
+        for obj in objects {
+            if let Some(backend) = storage.get(&obj.backend) {
+                let _ = backend.delete(&obj.storage_path).await;
+            }
+            let _ = StorageObjectRepository::delete(state.db.pool(), obj.id).await;
+        }
+    }
+    let _ = FileRepository::delete(state.db.pool(), file_id).await;
 }
 
 /// Copy a file to a different folder/bucket. Creates a new user_files entry
@@ -1352,19 +2099,18 @@ pub async fn copy_file(
         }
     }
 
-    let copy_name = available_copy_name(
-        state.db.pool(),
-        auth_user.user_id,
-        user_file.file_id,
-        &user_file.original_name,
+    let (copy_name, copy_file_id, materialized_copy) = prepare_copy(
+        &state,
+        &auth_user.username,
+        &user_file,
+        &target_bucket,
+        body.folder_id,
     )
     .await?;
-    validate_component_name(&copy_name).map_err(|e| {
-        AppError::BadRequest(format!("cannot copy: the copy name would be invalid: {e}"))
-    })?;
+
     let mut record = UserFileRecord::new(
         auth_user.user_id,
-        user_file.file_id,
+        copy_file_id,
         copy_name,
         user_file.mime_type.clone(),
         Some(target_bucket.clone()),
@@ -1374,18 +2120,26 @@ pub async fn copy_file(
     // Charge quota atomically BEFORE creating the reference, compensating on
     // failure, so a concurrent copy can never push the user over the limit.
     if !UserRepository::charge_storage(state.db.pool(), auth_user.user_id, file.size).await? {
+        if materialized_copy {
+            discard_materialized_file(&state, copy_file_id).await;
+        }
         return Err(AppError::BadRequest("storage quota exceeded".into()));
     }
     match UserFileRepository::create(state.db.pool(), record).await {
         Ok(_) => {
             // A new logical reference exists: keep ref_count consistent with the
             // upload dedup path, where every new user_files row counts toward the
-            // physical file.
-            FileRepository::update_ref_count(state.db.pool(), user_file.file_id, 1).await?;
+            // physical file. A materialized native copy already starts at 1.
+            if !materialized_copy {
+                FileRepository::update_ref_count(state.db.pool(), user_file.file_id, 1).await?;
+            }
         }
         Err(e) => {
             let _ = UserRepository::release_storage(state.db.pool(), auth_user.user_id, file.size)
                 .await;
+            if materialized_copy {
+                discard_materialized_file(&state, copy_file_id).await;
+            }
             return Err(e);
         }
     }
@@ -1506,9 +2260,52 @@ pub async fn batch_move(
                     }
                 }
 
-                match UserFileRepository::update_bucket_and_folder(
-                    state.db.pool(), uf.id, Some(target.to_string()), body.folder_id
-                ).await {
+                let repointed = match sync_native_location(
+                    &state,
+                    &uf,
+                    &auth_user.username,
+                    target,
+                    body.folder_id,
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        failed += 1;
+                        errors.push(format!("{}: {}", uf.original_name, e));
+                        continue;
+                    }
+                };
+
+                let updated = match repointed {
+                    Some(ref new_file) => {
+                        let res = UserFileRepository::update_bucket_folder_and_file(
+                            state.db.pool(),
+                            uf.id,
+                            Some(target.to_string()),
+                            body.folder_id,
+                            new_file.id,
+                        )
+                        .await;
+                        if matches!(res, Ok(true)) {
+                            let _ =
+                                FileRepository::update_ref_count(state.db.pool(), uf.file_id, -1)
+                                    .await;
+                        }
+                        res
+                    }
+                    None => {
+                        UserFileRepository::update_bucket_and_folder(
+                            state.db.pool(),
+                            uf.id,
+                            Some(target.to_string()),
+                            body.folder_id,
+                        )
+                        .await
+                    }
+                };
+
+                match updated {
                     Ok(true) => {
                         // See `move_file`: drop materialised shares so a file
                         // moved out of a shared folder loses the recipient's
@@ -1528,7 +2325,11 @@ pub async fn batch_move(
         }
     }
 
-    Ok(Json(BatchResultResponse { success, failed, errors }))
+    Ok(Json(BatchResultResponse {
+        success,
+        failed,
+        errors,
+    }))
 }
 
 /// Batch copy multiple files to a different folder/bucket.
@@ -1655,26 +2456,17 @@ pub async fn batch_copy(
                     }
                 }
 
-                let copy_name = match available_copy_name(
-                    state.db.pool(),
-                    auth_user.user_id,
-                    uf.file_id,
-                    &uf.original_name,
-                )
-                .await
-                {
-                    Ok(name) => name,
-                    Err(e) => {
-                        failed += 1;
-                        errors.push(format!("{}: {}", uf.original_name, e));
-                        continue;
-                    }
-                };
-                if let Err(e) = validate_component_name(&copy_name) {
-                    failed += 1;
-                    errors.push(format!("{}: copy name would be invalid ({e})", uf.original_name));
-                    continue;
-                }
+                let (copy_name, copy_file_id, materialized) =
+                    match prepare_copy(&state, &auth_user.username, &uf, target, body.folder_id)
+                        .await
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            failed += 1;
+                            errors.push(format!("{}: {}", uf.original_name, e));
+                            continue;
+                        }
+                    };
 
                 let file = match FileRepository::find_by_id(state.db.pool(), uf.file_id).await {
                     Ok(Some(f)) => f,
@@ -1709,8 +2501,11 @@ pub async fn batch_copy(
                 }
 
                 let mut record = UserFileRecord::new(
-                    auth_user.user_id, uf.file_id, copy_name,
-                    uf.mime_type.clone(), bucket,
+                    auth_user.user_id,
+                    copy_file_id,
+                    copy_name,
+                    uf.mime_type.clone(),
+                    bucket,
                 );
                 record.folder_id = body.folder_id;
                 // Charge quota atomically per item BEFORE creating the reference
@@ -1726,7 +2521,13 @@ pub async fn batch_copy(
                 }
                 match UserFileRepository::create(state.db.pool(), record).await {
                     Ok(_) => {
-                        FileRepository::update_ref_count(state.db.pool(), uf.file_id, 1).await?;
+                        // A materialized native copy already owns its blob and
+                        // starts with ref_count 1; a dedup copy shares the source
+                        // row and must be counted here.
+                        if !materialized {
+                            FileRepository::update_ref_count(state.db.pool(), uf.file_id, 1)
+                                .await?;
+                        }
                         success += 1;
                     }
                     Err(e) => {
@@ -1736,6 +2537,9 @@ pub async fn batch_copy(
                             file.size,
                         )
                         .await;
+                        if materialized {
+                            discard_materialized_file(&state, copy_file_id).await;
+                        }
                         failed += 1;
                         errors.push(format!("{}: {}", uf.original_name, e));
                     }
@@ -1745,7 +2549,11 @@ pub async fn batch_copy(
         }
     }
 
-    Ok(Json(BatchResultResponse { success, failed, errors }))
+    Ok(Json(BatchResultResponse {
+        success,
+        failed,
+        errors,
+    }))
 }
 
 /// Batch delete multiple files.
@@ -1797,11 +2605,23 @@ pub async fn batch_delete(
                 match UserFileRepository::delete(state.db.pool(), uf.id).await {
                     Ok(true) => {
                         // Release storage quota for the deleted file
-                        if let Ok(Some(f)) = FileRepository::find_by_id(state.db.pool(), uf.file_id).await {
-                            let _ = UserRepository::release_storage(state.db.pool(), auth_user.user_id, f.size).await;
+                        if let Ok(Some(f)) =
+                            FileRepository::find_by_id(state.db.pool(), uf.file_id).await
+                        {
+                            let _ = UserRepository::release_storage(
+                                state.db.pool(),
+                                auth_user.user_id,
+                                f.size,
+                            )
+                            .await;
                         }
                         // Remove shares for this file
-                        let _ = ShareRepository::delete_by_item(state.db.pool(), SharedItemType::File, uf.id).await;
+                        let _ = ShareRepository::delete_by_item(
+                            state.db.pool(),
+                            SharedItemType::File,
+                            uf.id,
+                        )
+                        .await;
                         success += 1
                     }
                     _ => { failed += 1; errors.push(format!("{}: delete failed", uf.original_name)); }
@@ -1811,7 +2631,11 @@ pub async fn batch_delete(
         }
     }
 
-    Ok(Json(BatchResultResponse { success, failed, errors }))
+    Ok(Json(BatchResultResponse {
+        success,
+        failed,
+        errors,
+    }))
 }
 
 // ── Trash ──
@@ -1838,13 +2662,9 @@ pub async fn list_trash(
 
     // All trashed files for this user (includes files deleted individually
     // AND files deleted as part of a folder deletion).
-    let (rows, _total) = UserFileRepository::list_trashed_by_user(
-        state.db.pool(),
-        auth_user.user_id,
-        0,
-        10000,
-    )
-    .await?;
+    let (rows, _total) =
+        UserFileRepository::list_trashed_by_user(state.db.pool(), auth_user.user_id, 0, 10000)
+            .await?;
 
     let files: Vec<TrashFileDto> = rows
         .into_iter()
@@ -1891,9 +2711,13 @@ pub async fn restore_trash_file(
 
     // If a destination folder is specified, verify it exists and belongs to the same bucket
     if let Some(dest_folder_id) = body.folder_id {
-        let dest_folder = FolderRepository::find_by_user_and_id(state.db.pool(), auth_user.user_id, dest_folder_id)
-            .await?
-            .ok_or_else(|| AppError::NotFound("destination folder not found".into()))?;
+        let dest_folder = FolderRepository::find_by_user_and_id(
+            state.db.pool(),
+            auth_user.user_id,
+            dest_folder_id,
+        )
+        .await?
+        .ok_or_else(|| AppError::NotFound("destination folder not found".into()))?;
 
         // Ensure the folder is in the same bucket as the file
         if dest_folder.bucket_name != user_file.bucket_name.as_deref().unwrap_or("default") {
@@ -1952,9 +2776,13 @@ pub async fn restore_trash_folder(
 
     // If a destination parent is specified, verify it's in the same bucket
     if let Some(dest_parent_id) = body.folder_id {
-        let dest_folder = FolderRepository::find_by_user_and_id(state.db.pool(), auth_user.user_id, dest_parent_id)
-            .await?
-            .ok_or_else(|| AppError::NotFound("destination folder not found".into()))?;
+        let dest_folder = FolderRepository::find_by_user_and_id(
+            state.db.pool(),
+            auth_user.user_id,
+            dest_parent_id,
+        )
+        .await?
+        .ok_or_else(|| AppError::NotFound("destination folder not found".into()))?;
 
         if dest_folder.bucket_name != folder.bucket_name {
             return Err(AppError::BadRequest(
@@ -2262,12 +3090,7 @@ pub async fn create_folder(
         }
     }
 
-    let record = FolderRecord::new(
-        auth_user.user_id,
-        body.bucket_name,
-        name,
-        body.parent_id,
-    );
+    let record = FolderRecord::new(auth_user.user_id, body.bucket_name, name, body.parent_id);
     let folder = FolderRepository::create(state.db.pool(), record).await?;
 
     let file_count = FolderRepository::count_files(state.db.pool(), folder.id).await?;
@@ -2311,13 +3134,9 @@ pub async fn list_folder_contents(
     // the breadcrumb walk would leak path information for folders the user can
     // see but that live in a different bucket.
     if let Some(fid) = folder_id {
-        let folder = FolderRepository::find_by_user_and_id(
-            state.db.pool(),
-            auth_user.user_id,
-            fid,
-        )
-        .await?
-        .ok_or_else(|| AppError::NotFound("folder not found".into()))?;
+        let folder = FolderRepository::find_by_user_and_id(state.db.pool(), auth_user.user_id, fid)
+            .await?
+            .ok_or_else(|| AppError::NotFound("folder not found".into()))?;
         if folder.bucket_name != *bucket {
             return Err(AppError::BadRequest(
                 "folder is in a different bucket than requested".into(),
@@ -2339,13 +3158,9 @@ pub async fn list_folder_contents(
     }
 
     // List subfolders
-    let folders = FolderRepository::list_children(
-        state.db.pool(),
-        auth_user.user_id,
-        bucket,
-        folder_id,
-    )
-    .await?;
+    let folders =
+        FolderRepository::list_children(state.db.pool(), auth_user.user_id, bucket, folder_id)
+            .await?;
 
     let folder_dtos: Vec<FolderDto> = {
         // Batch the per-folder counts and recursive sizes so listing N subfolders
@@ -2392,13 +3207,19 @@ pub async fn list_folder_contents(
     // Build breadcrumb path
     let path = if let Some(fid) = folder_id {
         let chain = FolderRepository::get_path(state.db.pool(), fid).await?;
-        let mut breadcrumbs = vec![FolderBreadcrumb { id: None, name: "Root".into() }];
+        let mut breadcrumbs = vec![FolderBreadcrumb {
+            id: None,
+            name: "Root".into(),
+        }];
         for (id, name) in chain {
             breadcrumbs.push(FolderBreadcrumb { id: Some(id), name });
         }
         breadcrumbs
     } else {
-        vec![FolderBreadcrumb { id: None, name: "Root".into() }]
+        vec![FolderBreadcrumb {
+            id: None,
+            name: "Root".into(),
+        }]
     };
 
     Ok(Json(FolderContentDto {
@@ -2420,12 +3241,8 @@ pub async fn list_all_folders(
         .ok_or_else(|| AppError::BadRequest("bucket parameter is required".into()))?;
     auth_user.require_bot_bucket(bucket)?;
 
-    let folders = FolderRepository::list_all_for_bucket(
-        state.db.pool(),
-        auth_user.user_id,
-        bucket,
-    )
-    .await?;
+    let folders =
+        FolderRepository::list_all_for_bucket(state.db.pool(), auth_user.user_id, bucket).await?;
 
     // Bots only see folders they can reach (the folder itself or one of its
     // ancestors is on their allow-list).
@@ -2488,13 +3305,9 @@ pub async fn resolve_folder_path(
         .map(|b| b.name.clone())
         .ok_or_else(|| AppError::NotFound("bucket not found".into()))?;
 
-    let result = FolderRepository::resolve_path(
-        state.db.pool(),
-        auth_user.user_id,
-        &bucket_name,
-        path,
-    )
-    .await?;
+    let result =
+        FolderRepository::resolve_path(state.db.pool(), auth_user.user_id, &bucket_name, path)
+            .await?;
 
     match result {
         Some((folder_id, path_chain)) => {
@@ -2555,7 +3368,41 @@ pub async fn rename_folder(
         )));
     }
 
+    let old_chain: Vec<String> = FolderRepository::get_path(state.db.pool(), folder.id)
+        .await?
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect();
+    let mut new_chain = old_chain.clone();
+    if let Some(leaf) = new_chain.last_mut() {
+        *leaf = name.clone();
+    }
+
     FolderRepository::update_name(state.db.pool(), folder.id, &name).await?;
+
+    // Native buckets mirror the file manager: re-key the folder subtree so the
+    // on-disk tree follows the rename.
+    if let Some(bucket) =
+        BucketRepository::find_by_name(state.db.pool(), &folder.bucket_name).await?
+    {
+        if is_bucket_native(&bucket) {
+            if let Err(e) = rekey_native_subtree(
+                &state,
+                &folder.bucket_name,
+                &auth_user.username,
+                &old_chain,
+                &new_chain,
+            )
+            .await
+            {
+                // Roll the rename back so the database never disagrees with a
+                // partially moved disk tree.
+                let _ =
+                    FolderRepository::update_name(state.db.pool(), folder.id, &folder.name).await;
+                return Err(e);
+            }
+        }
+    }
 
     Ok(Json(MessageResponse {
         message: format!("folder renamed to '{name}'"),
@@ -2625,7 +3472,13 @@ pub async fn delete_folder(
 
         // Remove shares for all files in the folder tree
         if !share_folder_ids.is_empty() {
-            let file_ids = UserFileRepository::list_ids_in_folders(state.db.pool(), auth_user.user_id, &share_folder_ids).await.unwrap_or_default();
+            let file_ids = UserFileRepository::list_ids_in_folders(
+                state.db.pool(),
+                auth_user.user_id,
+                &share_folder_ids,
+            )
+            .await
+            .unwrap_or_default();
             let _ = ShareRepository::delete_by_user_file_ids(state.db.pool(), &file_ids).await;
         }
     }
@@ -2665,13 +3518,10 @@ pub async fn move_folder(
     // The target folder must belong to the same user and the same bucket, so
     // folders can never end up nested across buckets.
     if let Some(mut target_id) = body.folder_id {
-        let target = FolderRepository::find_by_user_and_id(
-            state.db.pool(),
-            auth_user.user_id,
-            target_id,
-        )
-        .await?
-        .ok_or_else(|| AppError::NotFound("target folder not found".into()))?;
+        let target =
+            FolderRepository::find_by_user_and_id(state.db.pool(), auth_user.user_id, target_id)
+                .await?
+                .ok_or_else(|| AppError::NotFound("target folder not found".into()))?;
         require_bot_folder_access_ancestors(&state, &auth_user, &target).await?;
 
         if target.bucket_name != folder.bucket_name {
@@ -2708,7 +3558,34 @@ pub async fn move_folder(
         }
     }
 
+    let old_path = FolderRepository::get_path(state.db.pool(), folder.id).await?;
+    let old_chain: Vec<String> = old_path.into_iter().map(|(_, n)| n).collect();
+    let new_parent_chain = folder_chain_names(&state, body.folder_id).await?;
+
     FolderRepository::move_folder(state.db.pool(), folder.id, body.folder_id).await?;
+
+    // Native buckets mirror the file manager: re-key the moved subtree.
+    if let Some(bucket) =
+        BucketRepository::find_by_name(state.db.pool(), &folder.bucket_name).await?
+    {
+        if is_bucket_native(&bucket) {
+            let mut new_chain = new_parent_chain;
+            new_chain.push(folder.name.clone());
+            if let Err(e) = rekey_native_subtree(
+                &state,
+                &folder.bucket_name,
+                &auth_user.username,
+                &old_chain,
+                &new_chain,
+            )
+            .await
+            {
+                let _ = FolderRepository::move_folder(state.db.pool(), folder.id, folder.parent_id)
+                    .await;
+                return Err(e);
+            }
+        }
+    }
 
     // Shares are materialised per folder/file at share time, so a folder moved
     // out of a shared tree must not keep the recipients' access. Revoke the

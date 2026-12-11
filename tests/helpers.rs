@@ -143,7 +143,8 @@ pub async fn reset_db(db: &Database) {
         "TRUNCATE TABLE \
             files, users, api_keys, storage_objects, audit_logs, \
             admin_settings, buckets, user_groups, group_members, group_buckets, \
-            connections, storage_paths, user_folders, user_files, refresh_tokens \
+            connections, storage_paths, user_folders, user_files, refresh_tokens, \
+            backup_jobs \
          CASCADE",
     )
     .execute(db.pool())
@@ -225,6 +226,7 @@ pub async fn build_test_state_with_captcha(
         captcha_service: CaptchaService::new(&config.captcha, &config.security.encryption_token),
         secrets: keystone::utils::secrets::Secrets::from_token(&config.security.encryption_token),
         config,
+        backup_lock: tokio::sync::Mutex::new(()),
     });
 
     (state, temp_dir)

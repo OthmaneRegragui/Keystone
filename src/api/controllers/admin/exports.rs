@@ -106,17 +106,27 @@ pub async fn export_bucket_index(
     Path(bucket_name): Path<String>,
 ) -> AppResult<Json<BucketIndexExportDto>> {
     auth.require_admin()?;
+    Ok(Json(build_bucket_index(&state, &bucket_name).await?))
+}
 
+/// Build the export index document for a bucket. Shared by the admin
+/// export-index endpoint and the scheduled backup worker.
+pub async fn build_bucket_index(
+    state: &AppState,
+    bucket_name: &str,
+) -> AppResult<BucketIndexExportDto> {
     // Verify bucket exists
-    BucketRepository::find_by_name(state.db.pool(), &bucket_name)
+    BucketRepository::find_by_name(state.db.pool(), bucket_name)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("bucket '{}' not found", bucket_name)))?;
 
     // Fetch all files in the bucket (all users, non-deleted)
-    let file_rows: Vec<UserFileExportRow> = UserFileRepository::list_by_bucket_for_export(state.db.pool(), &bucket_name).await?;
+    let file_rows: Vec<UserFileExportRow> =
+        UserFileRepository::list_by_bucket_for_export(state.db.pool(), bucket_name).await?;
 
     // Fetch all folders in the bucket (all users)
-    let folder_rows: Vec<FolderExportRow> = FolderRepository::list_all_for_bucket_admin(state.db.pool(), &bucket_name).await?;
+    let folder_rows: Vec<FolderExportRow> =
+        FolderRepository::list_all_for_bucket_admin(state.db.pool(), bucket_name).await?;
 
     // Build folder path lookup: folder_id -> full path
     let folder_map: HashMap<String, (String, Option<String>)> = folder_rows
@@ -207,11 +217,11 @@ pub async fn export_bucket_index(
         .collect();
     users_dto.sort_by(|a, b| a.username.cmp(&b.username));
 
-    Ok(Json(BucketIndexExportDto {
-        bucket: bucket_name,
+    Ok(BucketIndexExportDto {
+        bucket: bucket_name.to_string(),
         exported_at: Utc::now().to_rfc3339(),
         users: users_dto,
-    }))
+    })
 }
 
 // ─── Export ZIP ───────────────────────────────────────────────
@@ -330,7 +340,7 @@ pub async fn export_bucket_zip(
 /// Compute the archive root folder for a bucket's physical storage directory:
 /// its path relative to a configured storage root (e.g. `p1/b1`), falling back
 /// to the bucket name when the path lives outside every storage root.
-fn bucket_zip_root(storage_roots: &[String], bucket_path: &str, bucket_name: &str) -> String {
+pub(crate) fn bucket_zip_root(storage_roots: &[String], bucket_path: &str, bucket_name: &str) -> String {
     let bp = std::path::Path::new(bucket_path);
     for root in storage_roots {
         let rp = std::path::Path::new(root);
@@ -437,7 +447,7 @@ fn add_dir_to_zip(
 /// Build a ZIP archive of a bucket's physical storage folder into `file`.
 /// Returns the number of files written and their total byte size. `file` must
 /// start empty and is left positioned at the end of the archive.
-async fn write_bucket_zip(
+pub(crate) async fn write_bucket_zip(
     bucket_path: &str,
     zip_root: &str,
     file: &mut std::fs::File,

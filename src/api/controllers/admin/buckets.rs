@@ -109,13 +109,21 @@ pub async fn create_bucket(
     validate_bucket_path(&body.path).map_err(|e| {
         AppError::Validation(format!("invalid bucket path: {e}"))
     })?;
-    let bucket = BucketRepository::create(state.db.pool(), body.name.trim(), &body.path).await?;
+    let layout = if body.use_blake3 {
+        crate::models::STORAGE_LAYOUT_BLAKE3
+    } else {
+        crate::models::STORAGE_LAYOUT_NATIVE
+    };
+    let bucket = BucketRepository::create_with_layout(state.db.pool(), body.name.trim(), &body.path, layout).await?;
     let backend = backend_for(&state, &bucket).await?;
     {
         let mut storage = state.storage.write().await;
         storage.register(bucket.name.clone(), backend);
     }
-    info!("admin {} created bucket '{}' at '{}'", auth.username, bucket.name, body.path);
+    info!(
+        "admin {} created bucket '{}' at '{}' (layout: {})",
+        auth.username, bucket.name, body.path, layout
+    );
     Ok(Json(BucketDto::from_bucket(bucket, 0, 0, 0, 0, 0)))
 }
 

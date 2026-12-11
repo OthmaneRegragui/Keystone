@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use crate::error::{AppError, AppResult};
-use crate::models::{BotPathRule, Bucket, Connection, MirrorJob, PlatformSettings, StoragePath, UserGroup};
+use crate::models::{BackupJob, BotPathRule, Bucket, Connection, MirrorJob, PlatformSettings, StoragePath, UserGroup};
 use serde::{Deserialize, Serialize};
 
 fn default_true() -> bool { true }
@@ -32,6 +32,11 @@ pub struct UpdateCaptchaSettingRequest {
 pub struct CreateBucketRequest {
     pub name: String,
     pub path: String,
+    /// When true (the default, and what omitting the field means) the bucket
+    /// stores content-addressed, deduplicated BLAKE3 blobs. When false it stores
+    /// every upload under `<username>/<folder path>/<file name>`.
+    #[serde(default = "default_true")]
+    pub use_blake3: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -191,6 +196,46 @@ pub struct UpdateMirrorJobRequest {
     pub prune: bool,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct CreateBackupJobRequest {
+    pub name: String,
+    pub source_bucket: String,
+    pub target_bucket: String,
+    /// User whose file manager receives the snapshot files.
+    pub owner_user_id: String,
+    #[serde(default)]
+    pub target_path: String,
+    #[serde(default = "default_true")]
+    pub include_index: bool,
+    #[serde(default = "default_true")]
+    pub include_zip: bool,
+    #[serde(default = "default_true")]
+    pub skip_unchanged: bool,
+    pub schedule_time: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateBackupJobRequest {
+    pub name: String,
+    pub source_bucket: String,
+    pub target_bucket: String,
+    /// User whose file manager receives the snapshot files.
+    pub owner_user_id: String,
+    #[serde(default)]
+    pub target_path: String,
+    #[serde(default = "default_true")]
+    pub include_index: bool,
+    #[serde(default = "default_true")]
+    pub include_zip: bool,
+    #[serde(default = "default_true")]
+    pub skip_unchanged: bool,
+    pub schedule_time: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
 // ─── Response DTOs (output) ──────────────────────────────────
 // These are lean HTTP transfer objects derived from core models.
 
@@ -204,6 +249,9 @@ pub struct BucketDto {
     pub path: String,
     pub is_active: bool,
     pub visible_to_users: bool,
+    /// True for the default content-addressed BLAKE3 layout, false when the
+    /// bucket mirrors the file manager on disk.
+    pub use_blake3: bool,
     pub storage_used: i64,
     pub storage_limit: i64,
     /// Number of soft-deleted files in this bucket (physically still on disk).
@@ -219,12 +267,14 @@ pub struct BucketDto {
 impl BucketDto {
     /// Create from a core `Bucket` with explicit storage usage, deleted stats, and orphaned stats.
     pub fn from_bucket(bucket: Bucket, storage_used: i64, deleted_files: i64, deleted_files_size: i64, orphaned_files: i64, orphaned_files_size: i64) -> Self {
+        let use_blake3 = bucket.uses_blake3();
         Self {
             id: bucket.id,
             name: bucket.name,
             path: bucket.path,
             is_active: bucket.is_active,
             visible_to_users: bucket.visible_to_users,
+            use_blake3,
             storage_used,
             storage_limit: bucket.storage_limit,
             deleted_files,
@@ -282,6 +332,82 @@ impl From<MirrorJob> for MirrorJobDto {
             updated_at: job.updated_at.to_rfc3339(),
         }
     }
+}
+
+#[derive(Debug, Serialize)]
+pub struct BackupJobDto {
+    pub id: String,
+    pub name: String,
+    pub source_bucket: String,
+    pub target_bucket: String,
+    pub target_path: String,
+    pub owner_user_id: Option<String>,
+    pub owner_username: Option<String>,
+    pub include_index: bool,
+    pub include_zip: bool,
+    pub skip_unchanged: bool,
+    pub schedule_time: String,
+    pub enabled: bool,
+    pub running: bool,
+    pub last_run_at: Option<String>,
+    pub last_finished_at: Option<String>,
+    pub next_run_at: Option<String>,
+    pub last_status: Option<String>,
+    pub last_error: Option<String>,
+    pub last_files_count: i32,
+    pub last_source_bytes: i64,
+    pub last_signature: Option<String>,
+    pub index_path: Option<String>,
+    pub index_size: Option<i64>,
+    pub index_hash: Option<String>,
+    pub zip_path: Option<String>,
+    pub zip_size: Option<i64>,
+    pub zip_hash: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl From<BackupJob> for BackupJobDto {
+    fn from(job: BackupJob) -> Self {
+        Self {
+            id: job.id.to_string(),
+            name: job.name,
+            source_bucket: job.source_bucket,
+            target_bucket: job.target_bucket,
+            target_path: job.target_path,
+            owner_user_id: job.owner_user_id.map(|id| id.to_string()),
+            owner_username: job.owner_username,
+            include_index: job.include_index,
+            include_zip: job.include_zip,
+            skip_unchanged: job.skip_unchanged,
+            schedule_time: job.schedule_time,
+            enabled: job.enabled,
+            running: job.running,
+            last_run_at: job.last_run_at.map(|d| d.to_rfc3339()),
+            last_finished_at: job.last_finished_at.map(|d| d.to_rfc3339()),
+            next_run_at: job.next_run_at.map(|d| d.to_rfc3339()),
+            last_status: job.last_status,
+            last_error: job.last_error,
+            last_files_count: job.last_files_count,
+            last_source_bytes: job.last_source_bytes,
+            last_signature: job.last_signature,
+            index_path: job.index_path,
+            index_size: job.index_size,
+            index_hash: job.index_hash,
+            zip_path: job.zip_path,
+            zip_size: job.zip_size,
+            zip_hash: job.zip_hash,
+            created_at: job.created_at.to_rfc3339(),
+            updated_at: job.updated_at.to_rfc3339(),
+        }
+    }
+}
+
+/// A user that can own backup snapshot files in a bucket (has upload access).
+#[derive(Debug, Serialize)]
+pub struct BackupOwnerDto {
+    pub id: String,
+    pub username: String,
 }
 
 #[derive(Debug, Serialize)]

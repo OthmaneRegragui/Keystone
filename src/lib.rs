@@ -20,6 +20,9 @@ pub struct AppState {
     /// the deployment's `ENCRYPTION_TOKEN`.
     pub secrets: crate::utils::secrets::Secrets,
     pub config: crate::config::Settings,
+    /// Serializes backup runs (scheduled and manual) so a "Run now" request
+    /// cannot overlap a scheduled job and disk/network load stays predictable.
+    pub backup_lock: tokio::sync::Mutex<()>,
 }
 
 impl AppState {

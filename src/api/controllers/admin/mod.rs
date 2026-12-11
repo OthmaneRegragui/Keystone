@@ -1,5 +1,6 @@
 pub mod api_keys;
 pub mod audit;
+pub mod backups;
 pub mod bots;
 pub mod buckets;
 pub mod connections;
@@ -15,6 +16,7 @@ pub mod users;
 
 pub use api_keys::*;
 pub use audit::*;
+pub use backups::*;
 pub use bots::*;
 pub use buckets::*;
 pub use connections::*;

@@ -20,6 +20,7 @@
 - **Trash** — soft-deleted files and folders with restore and permanent-delete (tree-aware)
 - **Admin panel** with user management, group permissions, bucket configuration, and platform settings
 - **Scheduled bucket mirroring** — admin-managed "robots" copy a source bucket into a target bucket daily (UTC), preserving each user's folder layout with independent physical copies (RAID-1 style), without charging user quotas
+- **Scheduled bucket backups** — write an indexer (JSON) and/or ZIP snapshot of a bucket into another bucket, as files owned by a chosen user, under a new dated folder per run, with optional "skip when nothing changed" runs
 - **Modern file explorer** with list/grid views, breadcrumbs, search, and shareable `?dir=` deep links
 - **Shared sidebar navigation** across all pages (Dashboard, Files, Shared, Trash, Account, Bots, Admin) with light/dark theme toggle
 - **Background workers** for garbage collection, integrity checks, reference counting, and stats
@@ -39,7 +40,7 @@ Server starts at `http://localhost:3000`. Navigate to `/setup` to create your fi
 
 ## Where Are Files Saved?
 
-Files are stored on disk under paths you configure. Each file is saved using its **BLAKE3 hash** as the filename, so duplicates are automatically detected and deduplicated.
+Files are stored on disk under paths you configure. By default each file is saved using its **BLAKE3 hash** as the filename, so duplicates are automatically detected and deduplicated. A bucket can instead be created with the **native tree** layout, which stores files at their human-readable path (`<username>/<folder path>/<file name>`) and disables deduplication.
 
 ```
 Your configured path/
@@ -134,6 +135,13 @@ In the Docker deployment `STORAGE_LOCAL_PATHS` is taken from `.env` (compose def
 $STORAGE_LOCAL_PATHS/<storage-path-slug>/<bucket-name>/<blake3-shards>
 # e.g. /mnt/keystone/data/test1/test1/fc/bd/<blake3-hash>
 ```
+
+#### Bucket storage layout
+
+Every bucket is created with one of two physical layouts:
+
+- **Deduplicated (BLAKE3)** — the default. Files land under `<bucket-root>/xx/yy/<blake3-hash>`; identical content is stored once and shared between uploads.
+- **Native tree** — uncheck *Deduplicated (BLAKE3) storage* when creating the bucket in **Administration → Buckets**. Files are written under `<bucket-root>/<username>/<folder path>/<file name>`, mirroring the file manager exactly. Uploads are never deduplicated, renames/moves move the blob on disk, and mirror jobs / imports are not available for these buckets. The layout is fixed at creation.
 
 #### Where files live on your PC (`DATA_HOST_PATH`)
 
@@ -310,7 +318,7 @@ These are evaluated with ANY-group-allow semantics: a user may use the capabilit
 
 ### Virtual Folders
 
-Folders are purely database-level constructs. Files are still stored by BLAKE3 hash on disk. The folder hierarchy (`user_folders`) organizes files logically within a bucket using an adjacency list pattern (self-referential `parent_id`).
+Folders are primarily database-level constructs: in deduplicated (BLAKE3) buckets files are still stored by hash on disk. The folder hierarchy (`user_folders`) organizes files logically within a bucket using an adjacency list pattern (self-referential `parent_id`). In native-tree buckets the folder hierarchy is also materialized on disk, so the bucket directory mirrors the file manager.
 
 ### Platform Settings
 
@@ -409,6 +417,8 @@ Multipart form upload with content-addressed deduplication.
 | `file` | binary | Yes | The file to upload |
 | `bucket` | text | No | Target bucket (defaults to user's first accessible bucket) |
 | `folder_id` | text | No | Target folder UUID (defaults to root) |
+| `on_conflict` | text | No | What to do when the same content already has this name in this folder: `rename` (default, saves as `name (2).ext`, `name (3).ext`, …), `reject` (returns `409 FILE_ALREADY_EXISTS` so an interactive client can prompt), or `overwrite` (replaces the existing file) |
+| `overwrite` | text | No | Legacy boolean form of `on_conflict=overwrite` (`true`) |
 
 **Response (201):**
 ```json
@@ -417,7 +427,7 @@ Multipart form upload with content-addressed deduplication.
   "duplicate": false
 }
 ```
-When `duplicate: true`, no new blob was written — only a new `user_files` reference. **Errors:** `400` empty file, `413` too large, `403` no upload permission.
+When `duplicate: true`, no new blob was written — only a new `user_files` reference. Uploading the same content with the same name into a **different folder** is plain deduplication and succeeds directly; only the same folder is treated as a name conflict. **Errors:** `400` empty file, `413` too large, `403` no upload permission, `409` name conflict when `on_conflict=reject`.
 
 #### GET `/api/files` — List Files
 Query params: `page` (default `1`), `per_page` (default `20`, max `100`), `search` (filename), `bucket` (name), `folder_id` (UUID).
@@ -670,6 +680,26 @@ Admin-managed scheduled "robots" that copy every active user link from `source_b
 | POST | `/api/admin/mirror-jobs/:id/run` | Queue the job for an immediate one-off run |
 
 `schedule_time` is a daily UTC `HH:MM` start time. `target_path` is an optional virtual-folder prefix inside the target bucket: `./y/` (stored as `y`) makes a source folder `x1` appear as `y/x1`; empty mirrors into the bucket root. `prune` (default `false`) removes only target links created by that job once their matching source link no longer exists. Jobs run sequentially in the background; the admin **Mirrors** tab shows live status, last-run counts, and errors.
+
+#### Backup Jobs
+Admin-managed scheduled snapshots. Each run writes up to two artifacts into `target_bucket` under `target_path/<YYYY-MM-DD-HH-MM-SS>/` (UTC):
+
+- `<source>-index.json` — the same export index used by *Export → Index* (users, folders, file names, hashes, sizes). Pair it with the ZIP to restore through *Import → Combined*.
+- `<source>.zip` — the bucket's physical storage tree (the same archive as *Export → ZIP*).
+
+Artifacts are created as regular files owned by the job's `owner_user_id` rather than raw storage objects, so the owning user sees each snapshot folder (`<target_path>/<timestamp>/`) in their file manager. The owner must have upload access to the target bucket; use the group ACLs to grant it. Files written by backups are not charged against the owner's storage quota (like mirror copies).
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| GET | `/api/admin/backup-jobs` | List all jobs |
+| GET | `/api/admin/backup-jobs/owners?bucket=<name>` | List users with upload access to a bucket (valid snapshot owners) |
+| POST | `/api/admin/backup-jobs` | Create: `{ "name", "source_bucket", "target_bucket", "owner_user_id", "target_path": "./backup-b1/", "include_index": true, "include_zip": true, "skip_unchanged": true, "schedule_time": "02:30", "enabled": true }` |
+| PUT | `/api/admin/backup-jobs/:id` | Update a job (same body as create) |
+| DELETE | `/api/admin/backup-jobs/:id` | Delete a job; already-written snapshot folders stay in the owner's file manager |
+| POST | `/api/admin/backup-jobs/:id/run` | Start the job immediately and return it with `running: true` |
+| GET | `/api/admin/backup-jobs/:id/artifacts/:kind` | Download the latest `index` or `zip` artifact |
+
+`target_path` is normalized like the mirror prefix (`./backup-b1/` → `backup-b1`); when omitted it defaults to `backup-<source bucket>`. At least one of `include_index` / `include_zip` must be enabled. Every successful run creates a new dated folder, so changed runs accumulate snapshots instead of overwriting the previous one. `skip_unchanged` (default `true`) compares a fingerprint of every active source file (name, folder, hash, size), plus the destination configuration (owner, bucket, folder, selected artifacts), with the previous run; when nothing changed the run writes nothing, keeps the previous snapshot paths, and still advances the schedule and reports `No changes`. Jobs run sequentially in the background (manual runs wait for a scheduled one to finish). `POST .../run` claims the job synchronously, executes it in a background task, and returns `running: true`; the admin **Backups** tab disables the job's actions and shows a progress bar until the worker clears the flag.
 
 #### Storage Paths
 Storage paths group buckets onto on-disk directories. The current base (first `STORAGE_LOCAL_PATHS` entry) is reported by `storage-base`; new paths are created under it.

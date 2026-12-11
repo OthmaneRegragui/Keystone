@@ -8,15 +8,26 @@ pub struct BucketRepository;
 
 impl BucketRepository {
     pub async fn create(pool: &PgPool, name: &str, path: &str) -> AppResult<Bucket> {
+        Self::create_with_layout(pool, name, path, crate::models::STORAGE_LAYOUT_BLAKE3).await
+    }
+
+    /// Create a bucket with an explicit physical storage layout.
+    pub async fn create_with_layout(
+        pool: &PgPool,
+        name: &str,
+        path: &str,
+        storage_layout: &str,
+    ) -> AppResult<Bucket> {
         let id = uuid::Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
 
         sqlx::query(
-            "INSERT INTO buckets (id, name, path, is_active, visible_to_users, created_at) VALUES ($1, $2, $3, true, true, $4)",
+            "INSERT INTO buckets (id, name, path, is_active, visible_to_users, storage_layout, created_at) VALUES ($1, $2, $3, true, true, $4, $5)",
         )
         .bind(&id)
         .bind(name)
         .bind(path)
+        .bind(storage_layout)
         .bind(&now)
         .execute(pool)
         .await
@@ -35,26 +46,28 @@ impl BucketRepository {
             is_active: true,
             visible_to_users: true,
             storage_limit: 0,
+            storage_layout: storage_layout.to_string(),
             created_at: Utc::now(),
         })
     }
 
     pub async fn list(pool: &PgPool) -> AppResult<Vec<Bucket>> {
-        let rows: Vec<(String, String, String, bool, bool, i64, String)> =
-            sqlx::query_as("SELECT id, name, path, is_active, visible_to_users, storage_limit, created_at FROM buckets ORDER BY name ASC")
+        let rows: Vec<(String, String, String, bool, bool, i64, String, String)> =
+            sqlx::query_as("SELECT id, name, path, is_active, visible_to_users, storage_limit, storage_layout, created_at FROM buckets ORDER BY name ASC")
                 .fetch_all(pool)
                 .await
                 .map_err(|e| AppError::Internal(format!("failed to list buckets: {e}")))?;
 
         Ok(rows
             .into_iter()
-            .map(|(id, name, path, is_active, visible, storage_limit, created_at)| Bucket {
+            .map(|(id, name, path, is_active, visible, storage_limit, storage_layout, created_at)| Bucket {
                 id,
                 name,
                 path,
                 is_active,
                 visible_to_users: visible,
                 storage_limit,
+                storage_layout,
                 created_at: chrono::DateTime::parse_from_rfc3339(&created_at)
                     .unwrap_or_default()
                     .with_timezone(&Utc),
@@ -63,20 +76,21 @@ impl BucketRepository {
     }
 
     pub async fn find_by_name(pool: &PgPool, name: &str) -> AppResult<Option<Bucket>> {
-        let row: Option<(String, String, String, bool, bool, i64, String)> =
-            sqlx::query_as("SELECT id, name, path, is_active, visible_to_users, storage_limit, created_at FROM buckets WHERE name = $1")
+        let row: Option<(String, String, String, bool, bool, i64, String, String)> =
+            sqlx::query_as("SELECT id, name, path, is_active, visible_to_users, storage_limit, storage_layout, created_at FROM buckets WHERE name = $1")
                 .bind(name)
                 .fetch_optional(pool)
                 .await
                 .map_err(|e| AppError::Internal(format!("failed to find bucket: {e}")))?;
 
-        Ok(row.map(|(id, name, path, is_active, visible, storage_limit, created_at)| Bucket {
+        Ok(row.map(|(id, name, path, is_active, visible, storage_limit, storage_layout, created_at)| Bucket {
             id,
             name,
             path,
             is_active,
             visible_to_users: visible,
             storage_limit,
+            storage_layout,
             created_at: chrono::DateTime::parse_from_rfc3339(&created_at)
                 .unwrap_or_default()
                 .with_timezone(&Utc),
@@ -84,20 +98,21 @@ impl BucketRepository {
     }
 
     pub async fn find_by_id(pool: &PgPool, id: &str) -> AppResult<Option<Bucket>> {
-        let row: Option<(String, String, String, bool, bool, i64, String)> =
-            sqlx::query_as("SELECT id, name, path, is_active, visible_to_users, storage_limit, created_at FROM buckets WHERE id = $1")
+        let row: Option<(String, String, String, bool, bool, i64, String, String)> =
+            sqlx::query_as("SELECT id, name, path, is_active, visible_to_users, storage_limit, storage_layout, created_at FROM buckets WHERE id = $1")
                 .bind(id)
                 .fetch_optional(pool)
                 .await
                 .map_err(|e| AppError::Internal(format!("failed to find bucket by id: {e}")))?;
 
-        Ok(row.map(|(id, name, path, is_active, visible, storage_limit, created_at)| Bucket {
+        Ok(row.map(|(id, name, path, is_active, visible, storage_limit, storage_layout, created_at)| Bucket {
             id,
             name,
             path,
             is_active,
             visible_to_users: visible,
             storage_limit,
+            storage_layout,
             created_at: chrono::DateTime::parse_from_rfc3339(&created_at)
                 .unwrap_or_default()
                 .with_timezone(&Utc),
@@ -195,8 +210,8 @@ impl BucketRepository {
     }
 
     pub async fn list_visible_to_user(pool: &PgPool, user_id: &str) -> AppResult<Vec<Bucket>> {
-        let rows: Vec<(String, String, String, bool, bool, i64, String)> = sqlx::query_as(
-            "SELECT DISTINCT b.id, b.name, b.path, b.is_active, b.visible_to_users, b.storage_limit, b.created_at
+        let rows: Vec<(String, String, String, bool, bool, i64, String, String)> = sqlx::query_as(
+            "SELECT DISTINCT b.id, b.name, b.path, b.is_active, b.visible_to_users, b.storage_limit, b.storage_layout, b.created_at
              FROM buckets b
              INNER JOIN group_buckets gb ON gb.bucket_id = b.id
              INNER JOIN group_members gm ON gb.group_id = gm.group_id AND gm.user_id = $1
@@ -210,13 +225,14 @@ impl BucketRepository {
 
         Ok(rows
             .into_iter()
-            .map(|(id, name, path, is_active, visible, storage_limit, created_at)| Bucket {
+            .map(|(id, name, path, is_active, visible, storage_limit, storage_layout, created_at)| Bucket {
                 id,
                 name,
                 path,
                 is_active,
                 visible_to_users: visible,
                 storage_limit,
+                storage_layout,
                 created_at: chrono::DateTime::parse_from_rfc3339(&created_at)
                     .unwrap_or_default()
                     .with_timezone(&Utc),
@@ -293,6 +309,26 @@ impl BucketRepository {
                 user_storage_limit: r.user_storage_limit,
             })
             .collect())
+    }
+
+    /// Users that may write into `bucket_name` (any group grants upload).
+    /// Used by the backup job form to offer valid snapshot owners.
+    /// Returns `(user_id, username)` ordered by username.
+    pub async fn list_uploaders(pool: &PgPool, bucket_name: &str) -> AppResult<Vec<(String, String)>> {
+        let rows = sqlx::query_as::<_, (String, String)>(
+            "SELECT DISTINCT u.id, u.username
+             FROM users u
+             INNER JOIN group_members gm ON gm.user_id = u.id
+             INNER JOIN group_buckets gb ON gb.group_id = gm.group_id
+             INNER JOIN buckets b ON b.id = gb.bucket_id
+             WHERE b.name = $1 AND b.is_active = true AND gb.can_upload = true
+             ORDER BY u.username ASC",
+        )
+        .bind(bucket_name)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to list bucket uploaders: {e}")))?;
+        Ok(rows)
     }
 }
 

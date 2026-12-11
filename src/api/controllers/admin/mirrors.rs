@@ -37,21 +37,23 @@ async fn validate_buckets(state: &AppState, source: &str, target: &str) -> AppRe
             "source and target buckets must be different".into(),
         ));
     }
-    if BucketRepository::find_by_name(state.db.pool(), source)
+    let source_bucket = BucketRepository::find_by_name(state.db.pool(), source)
         .await?
-        .is_none()
-    {
-        return Err(AppError::NotFound(format!(
-            "source bucket '{source}' not found"
-        )));
-    }
-    if BucketRepository::find_by_name(state.db.pool(), target)
+        .ok_or_else(|| AppError::NotFound(format!("source bucket '{source}' not found")))?;
+    let target_bucket = BucketRepository::find_by_name(state.db.pool(), target)
         .await?
-        .is_none()
-    {
-        return Err(AppError::NotFound(format!(
-            "target bucket '{target}' not found"
-        )));
+        .ok_or_else(|| AppError::NotFound(format!("target bucket '{target}' not found")))?;
+
+    // Mirroring is content-addressed: the worker copies blobs between buckets by
+    // BLAKE3 hash and assumes deduplication. A native bucket keeps a
+    // human-readable tree instead, so it cannot take part in a mirror job.
+    for bucket in [&source_bucket, &target_bucket] {
+        if !bucket.uses_blake3() {
+            return Err(AppError::Validation(format!(
+                "bucket '{}' uses the native storage layout, which does not support mirror jobs",
+                bucket.name
+            )));
+        }
     }
     Ok(())
 }

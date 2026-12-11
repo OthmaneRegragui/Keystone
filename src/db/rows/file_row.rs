@@ -41,16 +41,46 @@ pub struct FileRecord {
     pub original_name: String,
     pub mime_type: Option<String>,
     pub size: i64,
+    /// `blake3` for content-addressed deduplicated rows, `native` for rows that
+    /// own a single human-readable blob.
+    pub storage_layout: String,
 }
 
 impl FileRecord {
-    pub fn new(blake3_hash: String, original_name: String, mime_type: Option<String>, size: i64) -> Self {
+    pub fn new(
+        blake3_hash: String,
+        original_name: String,
+        mime_type: Option<String>,
+        size: i64,
+    ) -> Self {
         Self {
             id: Uuid::new_v4(),
             blake3_hash,
             original_name,
             mime_type,
             size,
+            storage_layout: crate::models::STORAGE_LAYOUT_BLAKE3.to_string(),
         }
+    }
+
+    /// A row for a native-layout upload. Native rows are never deduplicated.
+    pub fn new_native(
+        blake3_hash: String,
+        original_name: String,
+        mime_type: Option<String>,
+        size: i64,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            blake3_hash,
+            original_name,
+            mime_type,
+            size,
+            storage_layout: crate::models::STORAGE_LAYOUT_NATIVE.to_string(),
+        }
+    }
+
+    pub fn is_native(&self) -> bool {
+        self.storage_layout == crate::models::STORAGE_LAYOUT_NATIVE
     }
 }

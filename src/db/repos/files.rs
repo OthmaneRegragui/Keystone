@@ -15,13 +15,14 @@ impl FileRepository {
 
         // `ON CONFLICT DO NOTHING` makes the insert race-safe: two concurrent
         // uploads of identical content both miss `find_by_hash`, but only one
-        // wins the unique `blake3_hash` index. The loser reuses the winner's
-        // physical row instead of creating a duplicate (and a second
-        // `storage_objects` row pointing at the same blob).
+        // wins the unique `blake3_hash` index (which covers blake3-layout rows
+        // only). The loser reuses the winner's physical row instead of creating
+        // a duplicate (and a second `storage_objects` row pointing at the same
+        // blob).
         let inserted = sqlx::query(
-            r#"INSERT INTO files (id, blake3_hash, original_name, mime_type, size, ref_count, created_at, updated_at)
-               VALUES ($1, $2, $3, $4, $5, 1, $6, $6)
-               ON CONFLICT (blake3_hash) DO NOTHING"#,
+            r#"INSERT INTO files (id, blake3_hash, original_name, mime_type, size, ref_count, created_at, updated_at, storage_layout)
+               VALUES ($1, $2, $3, $4, $5, 1, $6, $6, 'blake3')
+               ON CONFLICT (blake3_hash) WHERE storage_layout = 'blake3' DO NOTHING"#,
         )
         .bind(&id)
         .bind(&record.blake3_hash)
@@ -47,6 +48,64 @@ impl FileRepository {
             })
     }
 
+    /// Insert a native-layout row. Native uploads are one row per physical blob,
+    /// so the same content may exist in several rows and there is no conflict
+    /// target: a row is always created.
+    pub async fn create_native(pool: &PgPool, record: FileRecord) -> AppResult<File> {
+        let now = Utc::now().to_rfc3339();
+        let id = record.id.to_string();
+
+        sqlx::query(
+            r#"INSERT INTO files (id, blake3_hash, original_name, mime_type, size, ref_count, created_at, updated_at, storage_layout)
+               VALUES ($1, $2, $3, $4, $5, 1, $6, $6, 'native')"#,
+        )
+        .bind(&id)
+        .bind(&record.blake3_hash)
+        .bind(&record.original_name)
+        .bind(&record.mime_type)
+        .bind(record.size)
+        .bind(&now)
+        .execute(pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to insert native file: {e}")))?;
+
+        Self::find_by_id(pool, record.id)
+            .await?
+            .ok_or_else(|| AppError::Internal("native file not found after insert".to_string()))
+    }
+
+    /// Refresh the content metadata of an existing native row after an upload
+    /// overwrites its blob at the same path.
+    pub async fn update_content(
+        pool: &PgPool,
+        id: Uuid,
+        blake3_hash: &str,
+        original_name: &str,
+        mime_type: Option<&str>,
+        size: i64,
+    ) -> AppResult<()> {
+        let affected = sqlx::query(
+            r#"UPDATE files
+               SET blake3_hash = $1, original_name = $2, mime_type = $3, size = $4, updated_at = $5
+               WHERE id = $6"#,
+        )
+        .bind(blake3_hash)
+        .bind(original_name)
+        .bind(mime_type)
+        .bind(size)
+        .bind(Utc::now().to_rfc3339())
+        .bind(id.to_string())
+        .execute(pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to update file content: {e}")))?
+        .rows_affected();
+
+        if affected == 0 {
+            return Err(AppError::NotFound(format!("file {id} not found")));
+        }
+        Ok(())
+    }
+
     pub async fn find_by_id(pool: &PgPool, id: Uuid) -> AppResult<Option<File>> {
         let row = sqlx::query_as::<_, FileRow>("SELECT * FROM files WHERE id = $1")
             .bind(id.to_string())
@@ -58,11 +117,15 @@ impl FileRepository {
     }
 
     pub async fn find_by_hash(pool: &PgPool, hash: &str) -> AppResult<Option<File>> {
-        let row = sqlx::query_as::<_, FileRow>("SELECT * FROM files WHERE blake3_hash = $1")
-            .bind(hash)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| AppError::Internal(format!("failed to query file by hash: {e}")))?;
+        // Only content-addressed rows participate in deduplication. Native rows
+        // own their blob and must never be reused by a hash lookup.
+        let row = sqlx::query_as::<_, FileRow>(
+            "SELECT * FROM files WHERE blake3_hash = $1 AND storage_layout = 'blake3'",
+        )
+        .bind(hash)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to query file by hash: {e}")))?;
 
         Ok(row.map(File::from))
     }

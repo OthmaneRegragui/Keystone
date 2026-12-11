@@ -8,6 +8,20 @@
     <script defer src="/static/vendor/alpine.min.js"></script>
     <script src="/static/vendor/tailwind.min.js"></script>
     <link rel="stylesheet" href="/static/app-theme.css?v=__KEYSTONE_VERSION__">
+    <style>
+        /* Indeterminate bar shown while a backup job is running. */
+        @keyframes keystone-backup-progress {
+            0%   { transform: translateX(-110%); }
+            100% { transform: translateX(240%); }
+        }
+        .backup-progress-bar {
+            width: 45%;
+            animation: keystone-backup-progress 1.25s ease-in-out infinite;
+        }
+        @media (prefers-reduced-motion: reduce) {
+            .backup-progress-bar { width: 100%; animation: none; opacity: 0.6; }
+        }
+    </style>
     <script>
         (function() {
             // Light/dark theme: saved choice wins, otherwise follow the OS.
@@ -78,7 +92,7 @@
         }
         function adminPanel() {
             var params = new URLSearchParams(window.location.search);
-            var validTabs = ['overview','paths','connections','buckets','groups','users','settings','updates','mirrors'];
+            var validTabs = ['overview','paths','connections','buckets','groups','users','settings','updates','mirrors','backups'];
             var initialTab = validTabs.indexOf(params.get('page')) >= 0 ? params.get('page') : 'overview';
 
             function authHeaders() {
@@ -175,7 +189,7 @@
                 backends: [],
                 groups: [],
                 groupDetail: null,
-                newBucket: { name: '', path: '' },
+                newBucket: { name: '', path: '', useBlake3: true },
                 newBucketPathId: '',
                 showAddBucket: false,
                 newGroupName: '',
@@ -189,7 +203,7 @@
                 groupSearch: '',
                 showBucketModal: false,
                 editBucket: null,
-                editBucketForm: { name: '', path: '', is_active: true, storage_limit: 0 },
+                editBucketForm: { name: '', path: '', is_active: true, use_blake3: true, storage_limit: 0 },
                 _bucketSearch: '',
                 _selectedBuckets: [],
                 storagePaths: [],
@@ -229,6 +243,20 @@
                 showMirrorModal: false,
                 editingMirror: null,
                 mirrorForm: { name: '', source_bucket: '', target_bucket: '', target_path: '', schedule_time: '00:00', enabled: true, prune: false },
+                backupJobs: [],
+                backupJobsLoading: false,
+                // Local marker for a "Run now" request: disables the job's
+                // controls immediately (before the next poll) and drives the
+                // progress bar until the worker clears `running`.
+                backupBusyId: null,
+                backupBusySinceFinishedAt: null,
+                backupBusySeenRunning: false,
+                showBackupModal: false,
+                editingBackup: null,
+                backupPathAuto: true,
+                backupOwners: [],
+                backupOwnersLoading: false,
+                backupForm: { name: '', source_bucket: '', target_bucket: '', owner_user_id: '', target_path: '', include_index: true, include_zip: true, skip_unchanged: true, schedule_time: '00:00', enabled: true },
                 setTab: function(t) {
                     this.tab = t;
                     var url = new URL(window.location);
@@ -254,6 +282,7 @@
                     self.loadConnections();
                     self.loadStorageBase();
                     self.loadMirrorJobs();
+                    self.loadBackupJobs();
                 },
                 loadStats: function() {
                     var self = this;
@@ -449,6 +478,282 @@
                         return r.json();
                     }).then(function() { self.loadMirrorJobs(); })
                       .catch(function(e) { alert(e.detail || e.error || 'Failed to update mirror job'); });
+                },
+                backupIsBusy: function(job) {
+                    return !!job.running || this.backupBusyId === job.id;
+                },
+                loadBackupJobs: function() {
+                    var self = this;
+                    self.backupJobsLoading = true;
+                    authFetch('/api/admin/backup-jobs')
+                        .then(function(r) { return r.ok ? r.json() : []; })
+                        .then(function(d) {
+                            self.backupJobs = d || [];
+                            self.backupJobsLoading = false;
+                            // Keep the table live while a job is running or
+                            // queued for an immediate run.
+                            var now = Date.now();
+                            var pending = false;
+                            self.backupJobs.forEach(function(j) {
+                                if (j.running) pending = true;
+                                if (j.next_run_at) {
+                                    var at = new Date(j.next_run_at).getTime();
+                                    if (!isNaN(at) && at <= now + 1000) pending = true;
+                                }
+                            });
+
+                            // Clear the local "Run now" marker only once the
+                            // poll confirms the run finished. Comparing
+                            // `last_finished_at` avoids clearing on a stale
+                            // response that was in flight before the claim.
+                            if (self.backupBusyId) {
+                                var busy = null;
+                                self.backupJobs.forEach(function(j) {
+                                    if (j.id === self.backupBusyId) busy = j;
+                                });
+                                if (!busy) {
+                                    self.backupBusyId = null;
+                                    self.backupBusySeenRunning = false;
+                                } else {
+                                    if (busy.running) self.backupBusySeenRunning = true;
+                                    var finishedAt = busy.last_finished_at || null;
+                                    if (!busy.running
+                                        && (self.backupBusySeenRunning
+                                            || finishedAt !== self.backupBusySinceFinishedAt)) {
+                                        self.backupBusyId = null;
+                                        self.backupBusySeenRunning = false;
+                                    } else {
+                                        pending = true;
+                                    }
+                                }
+                            }
+
+                            if (pending) {
+                                // Poll faster while a run is in progress so the
+                                // progress bar and status feel responsive.
+                                setTimeout(function() { self.loadBackupJobs(); },
+                                    self.backupBusyId ? 1000 : 3000);
+                            }
+                        })
+                        .catch(function() {
+                            self.backupJobsLoading = false;
+                            // Keep the progress bar moving through transient
+                            // poll failures rather than stalling forever.
+                            if (self.backupBusyId) {
+                                setTimeout(function() { self.loadBackupJobs(); }, 3000);
+                            }
+                        });
+                },
+                blankBackup: function() {
+                    return { name: '', source_bucket: '', target_bucket: '', owner_user_id: '', target_path: '', include_index: true, include_zip: true, skip_unchanged: true, schedule_time: '00:00', enabled: true };
+                },
+                openAddBackup: function() {
+                    this.editingBackup = null;
+                    this.backupPathAuto = true;
+                    this.backupForm = this.blankBackup();
+                    this.backupOwners = [];
+                    this.showBackupModal = true;
+                },
+                openEditBackup: function(job) {
+                    var savedOwner = job.owner_user_id || '';
+                    this.editingBackup = job;
+                    this.backupPathAuto = false;
+                    this.backupForm = {
+                        name: job.name,
+                        source_bucket: job.source_bucket,
+                        target_bucket: job.target_bucket,
+                        // Start empty; the saved id is applied once the owner
+                        // <select> actually has its <option> elements.
+                        owner_user_id: '',
+                        target_path: job.target_path || '',
+                        include_index: job.include_index,
+                        include_zip: job.include_zip,
+                        skip_unchanged: job.skip_unchanged,
+                        schedule_time: job.schedule_time,
+                        enabled: job.enabled
+                    };
+                    this.showBackupModal = true;
+                    this.loadBackupOwners(function() {
+                        if (this.backupOwners.some(function(u) { return u.id === savedOwner; })) {
+                            this.backupForm.owner_user_id = savedOwner;
+                        }
+                    });
+                },
+                // Users with upload access to the target bucket. Snapshots are
+                // stored as their files, so they show up in that user's file
+                // manager under a fresh dated folder.
+                // `onLoaded` runs after Alpine has rendered the options, which
+                // matters when restoring a saved value into the <select>.
+                loadBackupOwners: function(onLoaded) {
+                    var self = this;
+                    var bucket = self.backupForm.target_bucket;
+                    self.backupOwners = [];
+                    if (!bucket) {
+                        if (onLoaded) self.$nextTick(function() { onLoaded.call(self); });
+                        return;
+                    }
+                    self.backupOwnersLoading = true;
+                    authFetch('/api/admin/backup-jobs/owners?bucket=' + encodeURIComponent(bucket))
+                        .then(function(r) { return r.ok ? r.json() : []; })
+                        .then(function(d) {
+                            // Ignore a response for a bucket the admin already
+                            // switched away from.
+                            if (bucket !== self.backupForm.target_bucket) return;
+                            self.backupOwners = d || [];
+                            self.backupOwnersLoading = false;
+                            // Drop a selection that no longer has access.
+                            var stillValid = self.backupOwners.some(function(u) {
+                                return u.id === self.backupForm.owner_user_id;
+                            });
+                            if (!stillValid) self.backupForm.owner_user_id = '';
+                            if (onLoaded) self.$nextTick(function() { onLoaded.call(self); });
+                        })
+                        .catch(function() { self.backupOwnersLoading = false; });
+                },
+                onBackupTargetChange: function() {
+                    this.loadBackupOwners();
+                },
+                backupDefaultPath: function() {
+                    return this.backupForm.source_bucket ? ('backup-' + this.backupForm.source_bucket) : 'backup-<source>';
+                },
+                suggestBackupPath: function() {
+                    // Only track the source automatically until the admin types
+                    // a custom folder; editing an existing job never autofills.
+                    if (!this.backupPathAuto) return;
+                    this.backupForm.target_path = this.backupForm.source_bucket
+                        ? ('./backup-' + this.backupForm.source_bucket + '/')
+                        : '';
+                },
+                backupArtifactPreview: function() {
+                    var path = (this.backupForm.target_path || '').trim();
+                    path = path.replace(/^\.\//, '').replace(/^\/+/, '').replace(/\/+$/, '');
+                    if (!path) path = this.backupDefaultPath();
+                    var source = this.backupForm.source_bucket || '<source>';
+                    // Mirrors the worker: one dated folder per successful run.
+                    return './' + path + '/<YYYY-MM-DD-HH-MM-SS>/' + source + '-index.json, ' + source + '.zip';
+                },
+                backupPayload: function() {
+                    var f = this.backupForm;
+                    return {
+                        name: f.name,
+                        source_bucket: f.source_bucket,
+                        target_bucket: f.target_bucket,
+                        owner_user_id: f.owner_user_id,
+                        target_path: f.target_path || '',
+                        include_index: !!f.include_index,
+                        include_zip: !!f.include_zip,
+                        skip_unchanged: !!f.skip_unchanged,
+                        schedule_time: f.schedule_time,
+                        enabled: !!f.enabled
+                    };
+                },
+                saveBackup: function() {
+                    var self = this;
+                    var f = self.backupForm;
+                    if (!f.include_index && !f.include_zip) {
+                        alert('Select the indexer, the ZIP archive, or both.');
+                        return;
+                    }
+                    if (!f.target_bucket) {
+                        alert('Select a target bucket.');
+                        return;
+                    }
+                    if (!f.owner_user_id) {
+                        alert('Select the user who should own the snapshot files.');
+                        return;
+                    }
+                    var editing = self.editingBackup;
+                    var url = editing ? '/api/admin/backup-jobs/' + editing.id : '/api/admin/backup-jobs';
+                    var method = editing ? 'PUT' : 'POST';
+                    authFetch(url, {
+                        method: method,
+                        body: JSON.stringify(self.backupPayload())
+                    }).then(function(r) {
+                        if (!r.ok) return r.json().then(function(e) { throw e; });
+                        return r.json();
+                    }).then(function() {
+                        self.showBackupModal = false;
+                        self.editingBackup = null;
+                        self.loadBackupJobs();
+                    }).catch(function(e) { alert(e.detail || e.error || 'Failed to save backup job'); });
+                },
+                deleteBackup: function(job) {
+                    if (!confirm('Delete backup job "' + job.name + '"? Existing artifacts stay in the target bucket.')) return;
+                    var self = this;
+                    authFetch('/api/admin/backup-jobs/' + job.id, { method: 'DELETE' })
+                        .then(function(r) {
+                            if (!r.ok) return r.json().then(function(e) { throw e; });
+                            return r.json();
+                        })
+                        .then(function() { self.loadBackupJobs(); })
+                        .catch(function(e) { alert(e.detail || e.error || 'Failed to delete backup job'); });
+                },
+                runBackupNow: function(job) {
+                    var self = this;
+                    // Mark busy before the request so a double click cannot
+                    // queue the same job twice and the controls disable
+                    // immediately.
+                    self.backupBusyId = job.id;
+                    self.backupBusySinceFinishedAt = job.last_finished_at || null;
+                    self.backupBusySeenRunning = false;
+                    authFetch('/api/admin/backup-jobs/' + job.id + '/run', { method: 'POST' })
+                        .then(function(r) {
+                            if (!r.ok) return r.json().then(function(e) { throw e; });
+                            return r.json();
+                        })
+                        .then(function() { self.loadBackupJobs(); })
+                        .catch(function(e) {
+                            // The run never started (conflict, validation...):
+                            // drop the marker so the controls re-enable.
+                            self.backupBusyId = null;
+                            self.backupBusySeenRunning = false;
+                            self.loadBackupJobs();
+                            alert(e.detail || e.error || 'Failed to start backup job');
+                        });
+                },
+                toggleBackup: function(job) {
+                    var self = this;
+                    var payload = {
+                        name: job.name,
+                        source_bucket: job.source_bucket,
+                        target_bucket: job.target_bucket,
+                        owner_user_id: job.owner_user_id || '',
+                        target_path: job.target_path || '',
+                        include_index: job.include_index,
+                        include_zip: job.include_zip,
+                        skip_unchanged: job.skip_unchanged,
+                        schedule_time: job.schedule_time,
+                        enabled: !job.enabled
+                    };
+                    authFetch('/api/admin/backup-jobs/' + job.id, {
+                        method: 'PUT',
+                        body: JSON.stringify(payload)
+                    }).then(function(r) {
+                        if (!r.ok) return r.json().then(function(e) { throw e; });
+                        return r.json();
+                    }).then(function() { self.loadBackupJobs(); })
+                      .catch(function(e) { alert(e.detail || e.error || 'Failed to update backup job'); });
+                },
+                downloadBackupArtifact: function(job, kind) {
+                    var tok = null;
+                    try { tok = localStorage.getItem('token'); } catch (e) {}
+                    fetch('/api/admin/backup-jobs/' + job.id + '/artifacts/' + kind, {
+                        headers: { 'Authorization': 'Bearer ' + tok }
+                    }).then(function(r) {
+                        if (!r.ok) throw new Error('Download failed');
+                        return r.blob();
+                    }).then(function(blob) {
+                        var path = kind === 'index' ? job.index_path : job.zip_path;
+                        var name = (path || ('backup.' + (kind === 'index' ? 'json' : 'zip'))).split('/').pop();
+                        var url = URL.createObjectURL(blob);
+                        var a = document.createElement('a');
+                        a.href = url;
+                        a.download = name;
+                        document.body.appendChild(a);
+                        a.click();
+                        a.remove();
+                        setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
+                    }).catch(function(e) { alert(e.message || 'Download failed'); });
                 },
                 checkUpdate: function() {
                     // Ask the server (admin endpoint) for the latest release so
@@ -868,10 +1173,14 @@
                     if (!selectedPath) return;
                     authFetch('/api/admin/buckets', {
                         method: 'POST',
-                        body: JSON.stringify({ name: self.newBucket.name, path: selectedPath.path + '/' + self.newBucket.name })
+                        body: JSON.stringify({
+                            name: self.newBucket.name,
+                            path: selectedPath.path + '/' + self.newBucket.name,
+                            use_blake3: self.newBucket.useBlake3
+                        })
                     }).then(function(r) {
                         if (r.ok) {
-                            self.newBucket = { name: '', path: '' };
+                            self.newBucket = { name: '', path: '', useBlake3: true };
                             self.newBucketPathId = '';
                             self.showAddBucket = false;
                             self.loadBuckets();
@@ -979,7 +1288,7 @@
                 },
                 openEditBucket: function(b) {
                     this.editBucket = b;
-                    this.editBucketForm = { name: b.name, path: b.path, is_active: b.is_active, storage_limit_mb: b.storage_limit > 0 ? Math.round(b.storage_limit / 1048576) : 0 };
+                    this.editBucketForm = { name: b.name, path: b.path, is_active: b.is_active, use_blake3: b.use_blake3, storage_limit_mb: b.storage_limit > 0 ? Math.round(b.storage_limit / 1048576) : 0 };
                     this.showBucketModal = true;
                 },
                 saveEditBucket: function() {
@@ -1342,6 +1651,14 @@
                     var selectedPath = self.storagePaths.find(function(p) { return p.id === self.newBucketPathId; });
                     if (!selectedPath) return '';
                     return selectedPath.path + '/' + self.newBucket.name;
+                },
+                get bucketLayoutPreview() {
+                    var base = this.bucketPathPreview;
+                    if (!base) return '';
+                    if (this.newBucket.useBlake3) {
+                        return base + '/ab/cd/abcdef… (content-addressed, files with identical content share one copy)';
+                    }
+                    return base + '/<username>/<folders…>/<file name> (mirrors the file manager on disk)';
                 }
             };
         }
@@ -1366,6 +1683,7 @@
                     <button x-on:click="setTab('paths')" :class="tab==='paths' ? 'border-indigo-600 text-indigo-700' : 'border-transparent text-gray-500 hover:text-gray-700'" class="px-4 py-2.5 text-sm font-medium border-b-2 -mb-px transition">Paths</button>
                     <button x-on:click="setTab('buckets')" :class="tab==='buckets' ? 'border-indigo-600 text-indigo-700' : 'border-transparent text-gray-500 hover:text-gray-700'" class="px-4 py-2.5 text-sm font-medium border-b-2 -mb-px transition">Buckets</button>
                     <button x-on:click="setTab('mirrors')" :class="tab==='mirrors' ? 'border-indigo-600 text-indigo-700' : 'border-transparent text-gray-500 hover:text-gray-700'" class="px-4 py-2.5 text-sm font-medium border-b-2 -mb-px transition">Mirrors</button>
+                    <button x-on:click="setTab('backups')" :class="tab==='backups' ? 'border-indigo-600 text-indigo-700' : 'border-transparent text-gray-500 hover:text-gray-700'" class="px-4 py-2.5 text-sm font-medium border-b-2 -mb-px transition">Backups</button>
                     <button x-on:click="setTab('groups')" :class="tab==='groups' ? 'border-indigo-600 text-indigo-700' : 'border-transparent text-gray-500 hover:text-gray-700'" class="px-4 py-2.5 text-sm font-medium border-b-2 -mb-px transition">Groups</button>
                     <button x-on:click="setTab('users')" :class="tab==='users' ? 'border-indigo-600 text-indigo-700' : 'border-transparent text-gray-500 hover:text-gray-700'" class="px-4 py-2.5 text-sm font-medium border-b-2 -mb-px transition">Users</button>
                     <button x-on:click="setTab('settings')" :class="tab==='settings' ? 'border-indigo-600 text-indigo-700' : 'border-transparent text-gray-500 hover:text-gray-700'" class="px-4 py-2.5 text-sm font-medium border-b-2 -mb-px transition">Settings</button>
@@ -1991,11 +2309,219 @@
                     </div>
                 </div>
 
+                <!-- Backups Tab -->
+                <div x-show="tab==='backups'" class="space-y-6">
+                    <div class="flex items-center justify-between gap-3">
+                        <div>
+                            <p class="text-sm text-gray-500">Scheduled snapshots of a bucket into another bucket. Each run saves an indexer (JSON) and/or a ZIP archive as files owned by the selected user, in a new dated folder under the path you choose.</p>
+                            <p class="text-xs text-gray-400 mt-1">Runs daily in UTC. Enable <span class="font-medium">Skip when unchanged</span> to keep the previous snapshot untouched (and write nothing) when nothing in the source bucket changed.</p>
+                        </div>
+                        <button x-on:click="openAddBackup()" class="bg-indigo-600 text-white px-4 py-2 rounded-lg text-sm font-medium hover:bg-indigo-700 transition shrink-0">
+                            Add Backup Job
+                        </button>
+                    </div>
+
+                    <!-- Add/Edit Backup Modal -->
+                    <div x-show="showBackupModal" x-cloak class="fixed inset-0 z-50 flex items-center justify-center" style="display:none;">
+                        <div class="fixed inset-0 bg-black/40" x-on:click="showBackupModal = false"></div>
+                        <div class="relative bg-white rounded-2xl shadow-2xl w-full max-w-lg mx-4 max-h-[90vh] flex flex-col">
+                            <div class="flex items-center justify-between px-6 py-4 border-b border-gray-100">
+                                <h3 class="text-lg font-semibold text-gray-900" x-text="editingBackup ? 'Edit Backup Job' : 'New Backup Job'"></h3>
+                                <button x-on:click="showBackupModal = false" class="text-gray-400 hover:text-gray-600">
+                                    <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
+                                </button>
+                            </div>
+                            <div class="px-6 py-4 space-y-4 overflow-y-auto flex-1">
+                                <div>
+                                    <label class="block text-sm font-medium text-gray-700 mb-1">Name</label>
+                                    <input type="text" x-model="backupForm.name" placeholder="e.g. Nightly archive"
+                                        class="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500">
+                                </div>
+                                <div class="grid grid-cols-2 gap-3">
+                                    <div>
+                                        <label class="block text-sm font-medium text-gray-700 mb-1">Source bucket</label>
+                                        <select x-model="backupForm.source_bucket" x-on:change="suggestBackupPath()"
+                                            class="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500">
+                                            <option value="">Select...</option>
+                                            <template x-for="b in buckets" :key="b.id">
+                                                <option :value="b.name" x-text="b.name"></option>
+                                            </template>
+                                        </select>
+                                    </div>
+                                    <div>
+                                        <label class="block text-sm font-medium text-gray-700 mb-1">Target bucket</label>
+                                        <select x-model="backupForm.target_bucket" x-on:change="onBackupTargetChange()"
+                                            class="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500">
+                                            <option value="">Select...</option>
+                                            <template x-for="b in buckets" :key="b.id">
+                                                <option :value="b.name" x-text="b.name"></option>
+                                            </template>
+                                        </select>
+                                    </div>
+                                </div>
+                                <div>
+                                    <label class="block text-sm font-medium text-gray-700 mb-1">Snapshot owner</label>
+                                    <select x-model="backupForm.owner_user_id"
+                                        class="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500">
+                                        <option value="">Select a user...</option>
+                                        <template x-for="u in backupOwners" :key="u.id">
+                                            <option :value="u.id" :selected="u.id === backupForm.owner_user_id" x-text="u.username"></option>
+                                        </template>
+                                    </select>
+                                    <p class="text-xs text-gray-400 mt-1">
+                                        <span x-show="!backupForm.target_bucket">Pick a target bucket first.</span>
+                                        <span x-show="backupForm.target_bucket && backupOwnersLoading">Loading users with upload access...</span>
+                                        <span x-show="backupForm.target_bucket && !backupOwnersLoading && backupOwners.length === 0" class="text-amber-600">No user has upload access to this bucket. Grant access in Groups first.</span>
+                                        <span x-show="backupForm.target_bucket && !backupOwnersLoading && backupOwners.length > 0">The snapshot files are saved as this user's files, so they appear in that user's file manager.</span>
+                                    </p>
+                                </div>
+                                <div>
+                                    <label class="block text-sm font-medium text-gray-700 mb-1">Folder inside target bucket</label>
+                                    <input type="text" x-model="backupForm.target_path" x-on:input="backupPathAuto = false" placeholder="./backup-b1/"
+                                        class="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500">
+                                    <p class="text-xs text-gray-400 mt-1">Each run writes a new dated folder. Artifacts land at <span class="font-mono" x-text="backupArtifactPreview()"></span>. Leave blank to use <span class="font-mono" x-text="backupDefaultPath()"></span>.</p>
+                                </div>
+                                <div>
+                                    <label class="block text-sm font-medium text-gray-700 mb-2">What to back up</label>
+                                    <div class="space-y-2">
+                                        <label class="flex items-start gap-2 text-sm text-gray-700">
+                                            <input type="checkbox" x-model="backupForm.include_index" class="mt-0.5 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500">
+                                            <span>Indexer (JSON)
+                                                <span class="block text-xs text-gray-400">Metadata map of every user, folder, file name, hash and size. Pair it with the ZIP for a full restore.</span>
+                                            </span>
+                                        </label>
+                                        <label class="flex items-start gap-2 text-sm text-gray-700">
+                                            <input type="checkbox" x-model="backupForm.include_zip" class="mt-0.5 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500">
+                                            <span>ZIP archive
+                                                <span class="block text-xs text-gray-400">The bucket's physical storage tree packed into a single archive.</span>
+                                            </span>
+                                        </label>
+                                    </div>
+                                </div>
+                                <label class="flex items-start gap-2 text-sm text-gray-700">
+                                    <input type="checkbox" x-model="backupForm.skip_unchanged" class="mt-0.5 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500">
+                                    <span>Skip when nothing changed
+                                        <span class="block text-xs text-gray-400">Runs still update the schedule and status but keep the existing artifacts.</span>
+                                    </span>
+                                </label>
+                                <div>
+                                    <label class="block text-sm font-medium text-gray-700 mb-1">Start time (UTC)</label>
+                                    <input type="time" x-model="backupForm.schedule_time"
+                                        class="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500">
+                                    <p class="text-xs text-gray-400 mt-1">The job runs every day at this time.</p>
+                                </div>
+                                <label class="flex items-center gap-2 text-sm text-gray-700">
+                                    <input type="checkbox" x-model="backupForm.enabled" class="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500">
+                                    Enabled
+                                </label>
+                            </div>
+                            <div class="px-6 py-4 border-t border-gray-100 flex justify-end gap-2">
+                                <button x-on:click="showBackupModal = false" class="px-4 py-2 rounded-lg text-sm font-medium text-gray-600 hover:bg-gray-100 transition">Cancel</button>
+                                <button x-on:click="saveBackup()" class="bg-indigo-600 text-white px-4 py-2 rounded-lg text-sm font-medium hover:bg-indigo-700 transition"
+                                    x-text="editingBackup ? 'Save Changes' : 'Create Job'"></button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Backup Jobs Table -->
+                    <div class="bg-white rounded-xl shadow-sm border border-gray-200">
+                        <div class="overflow-x-auto">
+                        <table class="w-full text-sm">
+                            <thead>
+                                <tr class="text-left text-gray-500 border-b border-gray-100">
+                                    <th class="px-4 py-3 font-medium">Name</th>
+                                    <th class="px-4 py-3 font-medium">Source → Target</th>
+                                    <th class="px-4 py-3 font-medium">Schedule</th>
+                                    <th class="px-4 py-3 font-medium">Status</th>
+                                    <th class="px-4 py-3 font-medium">Last snapshot</th>
+                                    <th class="px-4 py-3 font-medium text-right">Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y divide-gray-100">
+                                <template x-for="job in backupJobs" :key="job.id">
+                                    <tr>
+                                        <td class="px-4 py-3">
+                                            <div class="font-medium text-gray-900" x-text="job.name"></div>
+                                            <span :class="job.enabled ? 'bg-green-100 text-green-700' : 'bg-gray-100 text-gray-500'"
+                                                class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium mt-1"
+                                                x-text="job.enabled ? 'Enabled' : 'Disabled'"></span>
+                                        </td>
+                                        <td class="px-4 py-3 text-gray-600">
+                                            <span class="font-mono text-xs" x-text="job.source_bucket"></span>
+                                            <span class="text-gray-400 mx-1">→</span>
+                                            <span class="font-mono text-xs" x-text="job.target_bucket"></span>
+                                            <div class="text-xs text-gray-400 mt-1 font-mono" x-text="'./' + (job.target_path ? job.target_path + '/' : '') + '[YYYY-MM-DD-HH-MM-SS]/'"></div>
+                                            <div class="text-xs text-gray-500 mt-1">
+                                                Owner: <span class="font-medium" x-text="job.owner_username || '—'"></span>
+                                            </div>
+                                            <div class="flex flex-wrap gap-1 mt-1">
+                                                <span x-show="job.include_index" class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-sky-100 text-sky-700">Index</span>
+                                                <span x-show="job.include_zip" class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-violet-100 text-violet-700">ZIP</span>
+                                                <span x-show="job.skip_unchanged" class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-gray-100 text-gray-600">Skip unchanged</span>
+                                            </div>
+                                        </td>
+                                        <td class="px-4 py-3 text-gray-600">
+                                            <div class="font-mono text-xs" x-text="job.schedule_time + ' UTC'"></div>
+                                            <div class="text-xs text-gray-400" x-text="job.enabled ? 'Next: ' + fmtDateTime(job.next_run_at) : 'Paused'"></div>
+                                        </td>
+                                        <td class="px-4 py-3">
+                                            <span x-show="job.running" class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-amber-100 text-amber-700">Running</span>
+                                            <span x-show="!job.running && job.last_status === 'success'" class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-green-100 text-green-700">Success</span>
+                                            <span x-show="!job.running && job.last_status === 'skipped'" class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-blue-100 text-blue-700">No changes</span>
+                                            <span x-show="!job.running && job.last_status === 'error'" class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-red-100 text-red-700">Error</span>
+                                            <span x-show="!job.running && !job.last_status" class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-gray-100 text-gray-600">Never run</span>
+                                            <!-- Indeterminate progress while queued/running; cleared as soon as the worker finishes. -->
+                                            <div x-show="backupIsBusy(job)" class="mt-2 w-36 max-w-full">
+                                                <div class="h-1.5 w-full bg-gray-200 rounded-full overflow-hidden">
+                                                    <div class="h-full bg-indigo-500 rounded-full backup-progress-bar"></div>
+                                                </div>
+                                                <div class="text-xs text-gray-400 mt-1"
+                                                    x-text="job.running ? 'Running…' : 'Starting…'"></div>
+                                            </div>
+                                            <div x-show="job.last_error" class="text-xs text-red-600 mt-1 break-words" x-text="job.last_error"></div>
+                                        </td>
+                                        <td class="px-4 py-3 text-gray-500">
+                                            <div class="text-xs" x-text="fmtDateTime(job.last_finished_at)"></div>
+                                            <div class="text-xs text-gray-400" x-show="job.last_status === 'success' || job.last_status === 'skipped'"
+                                                x-text="job.last_files_count + ' files, ' + fmtBytes(job.last_source_bytes)"></div>
+                                            <div class="flex flex-wrap gap-2 mt-1">
+                                                <button x-show="job.include_index && job.index_path" x-on:click="downloadBackupArtifact(job, 'index')"
+                                                    class="text-xs font-medium text-sky-700 hover:text-sky-900">Index JSON</button>
+                                                <button x-show="job.include_zip && job.zip_path" x-on:click="downloadBackupArtifact(job, 'zip')"
+                                                    class="text-xs font-medium text-violet-700 hover:text-violet-900">ZIP</button>
+                                            </div>
+                                        </td>
+                                        <td class="px-4 py-3 text-right whitespace-nowrap">
+                                            <button x-on:click="runBackupNow(job)" :disabled="backupIsBusy(job)"
+                                                class="text-xs font-medium text-indigo-600 hover:text-indigo-800 disabled:opacity-50 disabled:cursor-not-allowed mr-3"
+                                                x-text="backupIsBusy(job) ? 'Running…' : 'Run now'"></button>
+                                            <button x-on:click="toggleBackup(job)" :disabled="backupIsBusy(job)"
+                                                class="text-xs font-medium text-gray-600 hover:text-gray-800 disabled:opacity-50 mr-3"
+                                                x-text="job.enabled ? 'Disable' : 'Enable'"></button>
+                                            <button x-on:click="openEditBackup(job)" :disabled="backupIsBusy(job)"
+                                                class="text-xs font-medium text-indigo-600 hover:text-indigo-800 disabled:opacity-50 mr-3">Edit</button>
+                                            <button x-on:click="deleteBackup(job)" :disabled="backupIsBusy(job)"
+                                                class="text-xs font-medium text-red-600 hover:text-red-800 disabled:opacity-50">Delete</button>
+                                        </td>
+                                    </tr>
+                                </template>
+                                <tr x-show="backupJobs.length === 0">
+                                    <td colspan="6" class="px-4 py-8 text-center text-gray-400">
+                                        <span x-show="backupJobsLoading">Loading...</span>
+                                        <span x-show="!backupJobsLoading">No backup jobs configured</span>
+                                    </td>
+                                </tr>
+                            </tbody>
+                        </table>
+                        </div>
+                    </div>
+                </div>
+
                 <!-- Buckets Tab -->
                 <div x-show="tab==='buckets'" class="space-y-6">
                     <div class="flex items-center justify-between">
                         <p class="text-sm text-gray-500">Manage storage paths.</p>
-                        <button x-on:click="showAddBucket = true" class="bg-indigo-600 text-white px-4 py-2 rounded-lg text-sm font-medium hover:bg-indigo-700 transition">
+                        <button x-on:click="newBucket.useBlake3 = true; showAddBucket = true" class="bg-indigo-600 text-white px-4 py-2 rounded-lg text-sm font-medium hover:bg-indigo-700 transition">
                             Add Bucket
                         </button>
                     </div>
@@ -2027,6 +2553,17 @@
                                     <p x-show="newBucketPathId && newBucket.name" class="text-xs text-gray-500 font-mono bg-gray-50 rounded-lg px-3 py-2 mt-2">
                                         Bucket files will be stored at: <span x-text="bucketPathPreview"></span>
                                     </p>
+                                    <p x-show="newBucketPathId && newBucket.name" class="text-xs text-gray-500 font-mono bg-gray-50 rounded-lg px-3 py-2 mt-2">
+                                        <span x-text="bucketLayoutPreview"></span>
+                                    </p>
+                                    <label class="flex items-start gap-2 mt-3 cursor-pointer">
+                                        <input type="checkbox" x-model="newBucket.useBlake3"
+                                            class="mt-0.5 h-4 w-4 shrink-0 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500">
+                                        <span>
+                                            <span class="block text-sm font-medium text-gray-700">Deduplicated (BLAKE3) storage</span>
+                                            <span class="block text-xs text-gray-500 mt-0.5">Checked: content-addressed storage that deduplicates identical files. Unchecked: store files in a readable folder tree that mirrors the file manager.</span>
+                                        </span>
+                                    </label>
                                     <p x-show="storagePaths.length === 0" class="text-xs text-amber-600 mt-1">No paths configured. <a x-on:click.prevent="setTab('paths'); showAddBucket = false" href="#" class="underline">Create one first</a>.</p>
                                 </div>
                             </div>
@@ -2044,6 +2581,7 @@
                                 <tr class="text-left text-gray-500 border-b border-gray-100">
                                     <th class="px-4 py-3 font-medium">Name</th>
                                     <th class="px-4 py-3 font-medium">Path</th>
+                                    <th class="px-4 py-3 font-medium">Layout</th>
                                     <th class="px-4 py-3 font-medium">Storage</th>
                                     <th class="px-4 py-3 font-medium">Deleted</th>
                                     <th class="px-4 py-3 font-medium">Orphaned</th>
@@ -2058,6 +2596,10 @@
                                             <span class="font-medium text-gray-900" x-text="b.name"></span>
                                         </td>
                                         <td class="px-4 py-3 text-gray-500 font-mono text-xs" x-text="b.path"></td>
+                                        <td class="px-4 py-3">
+                                            <span x-show="b.use_blake3" class="bg-indigo-50 text-indigo-700 px-2 py-0.5 rounded-full text-xs font-medium">Deduplicated</span>
+                                            <span x-show="!b.use_blake3" class="bg-sky-50 text-sky-700 px-2 py-0.5 rounded-full text-xs font-medium">Native tree</span>
+                                        </td>
                                         <td class="px-4 py-3 text-xs">
                                             <span class="text-gray-900 font-medium" x-text="fmtBytes(b.storage_used)"></span>
                                             <template x-if="b.storage_limit > 0">
@@ -2128,6 +2670,11 @@
                                 <div>
                                     <label class="block text-sm font-medium text-gray-700 mb-1">Path</label>
                                     <input type="text" x-model="editBucketForm.path" readonly class="w-full rounded-lg border border-gray-200 px-3 py-2 text-sm font-mono bg-gray-50 text-gray-500 cursor-not-allowed">
+                                </div>
+                                <div>
+                                    <label class="block text-sm font-medium text-gray-700 mb-1">Storage layout</label>
+                                    <input type="text" :value="editBucketForm.use_blake3 ? 'Deduplicated (BLAKE3)' : 'Native tree (mirrors the file manager)'" readonly class="w-full rounded-lg border border-gray-200 px-3 py-2 text-sm bg-gray-50 text-gray-500 cursor-not-allowed">
+                                    <p class="text-xs text-gray-400 mt-1">The layout is fixed when the bucket is created.</p>
                                 </div>
                                 <div class="flex items-center justify-between">
                                     <label class="text-sm font-medium text-gray-700">Active</label>

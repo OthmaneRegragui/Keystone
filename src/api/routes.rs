@@ -160,7 +160,12 @@ pub fn api_routes() -> Router<Arc<AppState>> {
                     .route("/bots/:id", axum::routing::put(crate::api::controllers::admin::bots::update_bot).delete(crate::api::controllers::admin::bots::delete_bot))
                     .route("/mirror-jobs", axum::routing::get(crate::api::controllers::admin::list_mirror_jobs).post(crate::api::controllers::admin::create_mirror_job))
                     .route("/mirror-jobs/:id", axum::routing::put(crate::api::controllers::admin::update_mirror_job).delete(crate::api::controllers::admin::delete_mirror_job))
-                    .route("/mirror-jobs/:id/run", axum::routing::post(crate::api::controllers::admin::run_mirror_job_now)),
+                    .route("/mirror-jobs/:id/run", axum::routing::post(crate::api::controllers::admin::run_mirror_job_now))
+                    .route("/backup-jobs", axum::routing::get(crate::api::controllers::admin::list_backup_jobs).post(crate::api::controllers::admin::create_backup_job))
+                    .route("/backup-jobs/owners", axum::routing::get(crate::api::controllers::admin::list_backup_owners))
+                    .route("/backup-jobs/:id", axum::routing::put(crate::api::controllers::admin::update_backup_job).delete(crate::api::controllers::admin::delete_backup_job))
+                    .route("/backup-jobs/:id/run", axum::routing::post(crate::api::controllers::admin::run_backup_job_now))
+                    .route("/backup-jobs/:id/artifacts/:kind", axum::routing::get(crate::api::controllers::admin::download_backup_artifact)),
                 )
                 .layer(from_fn(reject_bots)),
         )

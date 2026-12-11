@@ -1,6 +1,7 @@
 pub mod backend;
 pub mod ftp;
 pub mod health;
+pub mod layout;
 pub mod local;
 
 use std::collections::HashMap;

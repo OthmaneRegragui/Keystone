@@ -147,7 +147,7 @@
                 modalCollapsed: {},        /* map of folderId -> true (collapsed) */
                 modalLoading: false,
                 /* duplicate upload dialog */
-                duplicateDialog: { show: false, entry: null },
+                duplicateDialog: { show: false, entry: null, name: '' },
                 showShareModal: false,
                 shareItemName: '',
                 shareItemType: '',
@@ -679,8 +679,11 @@
                     entry.status = 'uploading';
                     self.refreshUploads();
                     var fd = new FormData();
-                    fd.append('file', entry.file);
+                    fd.append('file', entry.file, entry.uploadName || entry.name);
                     if (entry.overwrite) fd.append('overwrite', 'true');
+                    /* Interactive uploads ask about a same-folder clash; API
+                       clients omit this field and the server auto-renames. */
+                    fd.append('on_conflict', entry.renameAttempt ? 'rename' : 'reject');
                     if (self.selectedBucket) fd.append('bucket', self.selectedBucket);
                     if (self.currentFolderId) fd.append('folder_id', self.currentFolderId);
                     var xhr = new XMLHttpRequest();
@@ -693,6 +696,13 @@
                     xhr.addEventListener('load', function() {
                         if (xhr.status === 401) { clearAuth(); window.location.href = '/login'; return; }
                         if (xhr.status >= 200 && xhr.status < 300) {
+                            var okJson = null;
+                            try { okJson = JSON.parse(xhr.responseText); } catch (ex) { okJson = null; }
+                            if (okJson && okJson.file && okJson.file.name) {
+                                entry.name = okJson.file.name;
+                            }
+                            entry.uploadName = null;
+                            entry.renameAttempt = false;
                             entry.status = 'done';
                             entry.progress = 100;
                             self.refreshUploads();
@@ -776,15 +786,41 @@
                 },
                 /* ── Duplicate Upload Dialog ── */
                 openDuplicateDialog: function(entry) {
-                    this.duplicateDialog = { show: true, entry: entry };
+                    this.duplicateDialog = { show: true, entry: entry, name: this.suggestCopyName(entry ? entry.name : '') };
                     this.refreshUploads();
                 },
+                /* "text.txt" -> "text (2).txt" (keeps the extension, leaves
+                   dotfiles like ".env" intact). */
+                suggestCopyName: function(name) {
+                    if (!name) return '';
+                    var dot = name.lastIndexOf('.');
+                    if (dot <= 0) return name + ' (2)';
+                    return name.slice(0, dot) + ' (2)' + name.slice(dot);
+                },
                 closeDuplicateDialog: function() {
-                    this.duplicateDialog = { show: false, entry: null };
+                    this.duplicateDialog = { show: false, entry: null, name: '' };
+                },
+                renameFile: function(entry) {
+                    if (!entry) { this.closeDuplicateDialog(); return; }
+                    var newName = (this.duplicateDialog.name || '').trim();
+                    var err = this.validateName(newName);
+                    if (err) { alert('Invalid file name: ' + err); return; }
+                    this.closeDuplicateDialog();
+                    entry.uploadName = newName;
+                    entry.renameAttempt = true;
+                    entry.overwrite = false;
+                    entry.status = 'uploading';
+                    entry.progress = 0;
+                    entry.error = '';
+                    this.startUpload(entry);
+                    this.refreshUploads();
+                    this.maybeShowNextDuplicate();
                 },
                 replaceFile: function(entry) {
                     this.closeDuplicateDialog();
                     if (!entry) return;
+                    entry.uploadName = null;
+                    entry.renameAttempt = false;
                     entry.overwrite = true;
                     entry.status = 'uploading';
                     entry.progress = 0;
@@ -2214,13 +2250,22 @@
                         <div class="min-w-0 flex-1">
                             <h3 class="text-lg font-semibold text-gray-900">File already exists</h3>
                             <p class="text-sm text-gray-500 mt-1 break-words">
-                                There is already a file named "<span class="font-medium text-gray-700" x-text="duplicateDialog.entry ? duplicateDialog.entry.name : ''"></span>" in this folder. What do you want to do?
+                                There is already a file named "<span class="font-medium text-gray-700" x-text="duplicateDialog.entry ? duplicateDialog.entry.name : ''"></span>" in this folder. Keep both by saving this upload under a new name, or replace the existing file.
                             </p>
                         </div>
+                    </div>
+                    <div class="mt-4">
+                        <label class="block text-xs font-medium text-gray-600 mb-1">Keep both — save the new file as</label>
+                        <input type="text" x-model="duplicateDialog.name"
+                            x-on:keydown.enter.prevent="renameFile(duplicateDialog.entry)"
+                            class="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm font-mono focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500">
+                        <p class="text-xs text-gray-400 mt-1">The existing file stays untouched.</p>
                     </div>
                     <div class="flex justify-end gap-2 mt-6">
                         <button x-on:click="ignoreFile(duplicateDialog.entry)"
                             class="px-4 py-2 text-sm font-medium rounded-lg border border-gray-300 text-gray-700 hover:bg-gray-50 transition">Ignore</button>
+                        <button x-on:click="renameFile(duplicateDialog.entry)"
+                            class="px-4 py-2 text-sm font-medium rounded-lg border border-gray-300 text-gray-700 hover:bg-gray-50 transition">Keep both</button>
                         <button x-on:click="replaceFile(duplicateDialog.entry)"
                             class="px-4 py-2 text-sm font-medium rounded-lg bg-amber-500 text-white hover:bg-amber-600 transition">Replace</button>
                     </div>

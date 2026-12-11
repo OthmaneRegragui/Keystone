@@ -91,6 +91,73 @@ fn build_multipart_with_overwrite(
     (content_type, Body::from(Bytes::from(multipart_body)))
 }
 
+fn build_multipart_with_conflict(
+    body: &[u8],
+    filename: &str,
+    bucket: Option<&str>,
+    on_conflict: &str,
+) -> (String, Body) {
+    let boundary = "----testboundary123";
+    let mut multipart_body = Vec::new();
+
+    multipart_body.extend_from_slice(format!("--{}\r\n", boundary).as_bytes());
+    multipart_body.extend_from_slice(
+        format!(
+            "Content-Disposition: form-data; name=\"file\"; filename=\"{}\"\r\n",
+            filename
+        )
+        .as_bytes(),
+    );
+    multipart_body.extend_from_slice(b"Content-Type: application/octet-stream\r\n\r\n");
+    multipart_body.extend_from_slice(body);
+    multipart_body.extend_from_slice(b"\r\n");
+
+    if let Some(bucket_name) = bucket {
+        multipart_body.extend_from_slice(format!("--{}\r\n", boundary).as_bytes());
+        multipart_body.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"bucket\"\r\n\r\n",
+        );
+        multipart_body.extend_from_slice(bucket_name.as_bytes());
+        multipart_body.extend_from_slice(b"\r\n");
+    }
+
+    multipart_body.extend_from_slice(format!("--{}\r\n", boundary).as_bytes());
+    multipart_body.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"on_conflict\"\r\n\r\n",
+    );
+    multipart_body.extend_from_slice(on_conflict.as_bytes());
+    multipart_body.extend_from_slice(b"\r\n");
+
+    multipart_body.extend_from_slice(format!("--{}--\r\n", boundary).as_bytes());
+
+    let content_type = format!("multipart/form-data; boundary={}", boundary);
+    (content_type, Body::from(Bytes::from(multipart_body)))
+}
+
+async fn upload_bytes(
+    app: &axum::Router,
+    token: &str,
+    body: &[u8],
+    filename: &str,
+    bucket: &str,
+    on_conflict: Option<&str>,
+) -> axum::http::Response<Body> {
+    let (content_type, multipart_body) = match on_conflict {
+        Some(mode) => build_multipart_with_conflict(body, filename, Some(bucket), mode),
+        None => build_multipart(body, filename, Some(bucket)),
+    };
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/files")
+        .header("content-type", &content_type)
+        .header("authorization", format!("Bearer {}", token))
+        .body(multipart_body)
+        .unwrap();
+    tower::ServiceExt::oneshot(app.clone(), request)
+        .await
+        .expect("Failed to send upload request")
+}
+
 async fn setup_bucket_access(state: &AppState, user_id: Uuid, bucket_name: &str) {
     // Bucket names are globally unique and the test DB is shared across tests
     // that run in parallel, so tolerate an existing bucket: on a name conflict
@@ -350,8 +417,14 @@ async fn test_upload_same_name_same_content_returns_409() {
         .expect("Failed to send request");
     assert_eq!(resp.status(), 200);
 
-    // Second upload: identical content + identical name -> 409, not 500
-    let (content_type2, body2) = build_multipart(b"dup content", "dup.txt", Some("default"));
+    // Second upload: identical content + identical name, explicitly asking the
+    // server to reject instead of auto-renaming -> 409, not 500
+    let (content_type2, body2) = build_multipart_with_conflict(
+        b"dup content",
+        "dup.txt",
+        Some("default"),
+        "reject",
+    );
     let request2 = axum::http::Request::builder()
         .method("POST")
         .uri("/api/files")
@@ -374,6 +447,104 @@ async fn test_upload_same_name_same_content_returns_409() {
     );
     assert_eq!(json["title"], "File Already Exists");
     assert_eq!(json["status"], 409);
+}
+
+#[tokio::test]
+async fn test_upload_same_name_same_folder_auto_renames() {
+    let (app, state) = build_app().await;
+    let (user_id, _username, email, password) =
+        helpers::create_test_user(&state.db, UserRole::User, "pass123").await;
+
+    setup_bucket_access(&state, user_id, "default").await;
+    let token = helpers::login_user(&app, &email, &password).await;
+
+    // API default: a duplicate at the same path is kept as "name (2).ext"
+    // instead of failing with a conflict.
+    let resp = upload_bytes(&app, &token, b"rename me", "notes.txt", "default", None).await;
+    assert_eq!(resp.status(), 200);
+    let json = helpers::response_json(resp).await;
+    assert_eq!(json["file"]["name"], "notes.txt");
+    assert_eq!(json["duplicate"], false);
+
+    let resp = upload_bytes(&app, &token, b"rename me", "notes.txt", "default", None).await;
+    assert_eq!(resp.status(), 200);
+    let json = helpers::response_json(resp).await;
+    assert_eq!(json["file"]["name"], "notes (2).txt");
+    assert_eq!(json["duplicate"], true);
+
+    let resp = upload_bytes(&app, &token, b"rename me", "notes.txt", "default", None).await;
+    assert_eq!(resp.status(), 200);
+    let json = helpers::response_json(resp).await;
+    assert_eq!(json["file"]["name"], "notes (3).txt");
+
+    // All three are distinct logical entries pointing at one blob.
+    let resp = helpers::get_auth(&app, "/api/files?bucket=default", &token).await;
+    assert_eq!(resp.status(), 200);
+    let json = helpers::response_json(resp).await;
+    assert_eq!(json["total"], 3);
+}
+
+#[tokio::test]
+async fn test_upload_same_content_name_in_other_folder_does_not_conflict() {
+    let (app, state) = build_app().await;
+    let (user_id, _username, email, password) =
+        helpers::create_test_user(&state.db, UserRole::User, "pass123").await;
+
+    setup_bucket_access(&state, user_id, "default").await;
+    let token = helpers::login_user(&app, &email, &password).await;
+
+    let mut folder_ids = Vec::new();
+    for name in ["docs", "photos"] {
+        let resp = helpers::json_post_auth(
+            &app,
+            "/api/folders",
+            &serde_json::json!({ "name": name, "bucket_name": "default" }),
+            &token,
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+        let json = helpers::response_json(resp).await;
+        folder_ids.push(json["id"].as_str().unwrap().to_string());
+    }
+
+    let (content_type, body) = build_multipart_in_folder(b"shared", "same.txt", "default", &folder_ids[0]);
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/files")
+        .header("content-type", &content_type)
+        .header("authorization", format!("Bearer {}", token))
+        .body(body)
+        .unwrap();
+    let resp = tower::ServiceExt::oneshot(app.clone(), request)
+        .await
+        .expect("Failed to send request");
+    assert_eq!(resp.status(), 200);
+    let first = helpers::response_json(resp).await;
+
+    // Same content + same name, different folder: this is plain deduplication
+    // and must upload directly instead of surfacing the "already exists" modal.
+    let (content_type2, body2) =
+        build_multipart_in_folder(b"shared", "same.txt", "default", &folder_ids[1]);
+    let request2 = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/files")
+        .header("content-type", &content_type2)
+        .header("authorization", format!("Bearer {}", token))
+        .body(body2)
+        .unwrap();
+    let resp2 = tower::ServiceExt::oneshot(app.clone(), request2)
+        .await
+        .expect("Failed to send request");
+    assert_eq!(resp2.status(), 200);
+    let second = helpers::response_json(resp2).await;
+
+    assert_eq!(second["file"]["name"], "same.txt");
+    assert_eq!(second["duplicate"], true);
+    assert_eq!(second["file"]["hash"], first["file"]["hash"]);
+    assert_ne!(
+        second["file"]["user_file_id"],
+        first["file"]["user_file_id"]
+    );
 }
 
 #[tokio::test]

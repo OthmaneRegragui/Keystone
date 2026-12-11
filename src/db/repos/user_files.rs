@@ -245,6 +245,40 @@ impl UserFileRepository {
     }
 
     /// Find a soft-deleted user_file by user_id + file_id + original_name (for re-upload restoration).
+    /// True when the user has an active link in `bucket_name` whose physical
+    /// storage object lives at `storage_path`. The backup worker uses this to
+    /// notice that a previous snapshot was deleted from the file manager, so a
+    /// skipped run does not leave the job pointing at a file the user cannot
+    /// see anymore.
+    pub async fn exists_active_in_bucket_at_path(
+        pool: &PgPool,
+        user_id: Uuid,
+        bucket_name: &str,
+        storage_path: &str,
+    ) -> AppResult<bool> {
+        let exists = sqlx::query_scalar::<_, bool>(
+            r#"SELECT EXISTS(
+                   SELECT 1
+                   FROM user_files uf
+                   INNER JOIN storage_objects so ON so.file_id = uf.file_id
+                   WHERE uf.user_id = $1
+                     AND uf.bucket_name = $2
+                     AND uf.deleted_at IS NULL
+                     AND uf.purged_at IS NULL
+                     AND so.storage_path = $3
+               )"#,
+        )
+        .bind(user_id.to_string())
+        .bind(bucket_name)
+        .bind(storage_path)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to check user file path: {e}")))?;
+
+        Ok(exists)
+    }
+
+    /// Find a soft-deleted user_file by user_id + file_id + original_name (for re-upload restoration).
     pub async fn find_deleted_by_user_file_and_name(
         pool: &PgPool,
         user_id: Uuid,
@@ -309,6 +343,89 @@ impl UserFileRepository {
         .map_err(|e| AppError::Internal(format!("failed to query user_file: {e}")))?;
 
         Ok(row.map(UserFile::from))
+    }
+
+    /// Find an ACTIVE (non-deleted) user_file at an exact logical path
+    /// (bucket + folder + name) for the same physical file. Since migration
+    /// 0035 uniqueness is per folder, so the same content+name may legitimately
+    /// exist in another folder of the same bucket.
+    pub async fn find_active_in_folder_by_user_file_and_name(
+        pool: &PgPool,
+        user_id: Uuid,
+        file_id: Uuid,
+        original_name: &str,
+        bucket_name: &str,
+        folder_id: Option<Uuid>,
+    ) -> AppResult<Option<UserFile>> {
+        let row = sqlx::query_as::<_, UserFileRow>(
+            "SELECT * FROM user_files WHERE user_id = $1 AND file_id = $2 AND original_name = $3 \
+             AND COALESCE(bucket_name, '') = $4 AND COALESCE(folder_id, '') = $5 \
+             AND deleted_at IS NULL LIMIT 1",
+        )
+        .bind(user_id.to_string())
+        .bind(file_id.to_string())
+        .bind(original_name)
+        .bind(bucket_name)
+        .bind(folder_id.map(|f| f.to_string()).unwrap_or_default())
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to query user_file: {e}")))?;
+
+        Ok(row.map(UserFile::from))
+    }
+
+    /// Find a soft-deleted user_file at an exact logical path (bucket + folder +
+    /// name) for re-upload restoration. Scoping by folder keeps a restore from
+    /// dragging a trashed row into a different folder.
+    pub async fn find_deleted_in_folder_by_user_file_and_name(
+        pool: &PgPool,
+        user_id: Uuid,
+        file_id: Uuid,
+        original_name: &str,
+        bucket_name: &str,
+        folder_id: Option<Uuid>,
+    ) -> AppResult<Option<UserFile>> {
+        let row = sqlx::query_as::<_, UserFileRow>(
+            "SELECT * FROM user_files WHERE user_id = $1 AND file_id = $2 AND original_name = $3 \
+             AND COALESCE(bucket_name, '') = $4 AND COALESCE(folder_id, '') = $5 \
+             AND deleted_at IS NOT NULL AND purged_at IS NULL LIMIT 1",
+        )
+        .bind(user_id.to_string())
+        .bind(file_id.to_string())
+        .bind(original_name)
+        .bind(bucket_name)
+        .bind(folder_id.map(|f| f.to_string()).unwrap_or_default())
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to query soft-deleted user_file: {e}")))?;
+
+        Ok(row.map(UserFile::from))
+    }
+
+    /// Whether an active or soft-deleted (but not purged) user_file already uses
+    /// `name` in the given folder. Auto-rename picks a name that is free for the
+    /// unique index, which also covers soft-deleted rows.
+    pub async fn name_taken_in_folder(
+        pool: &PgPool,
+        user_id: Uuid,
+        bucket_name: &str,
+        folder_id: Option<Uuid>,
+        name: &str,
+    ) -> AppResult<bool> {
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT id FROM user_files WHERE user_id = $1 AND original_name = $2 \
+             AND COALESCE(bucket_name, '') = $3 AND COALESCE(folder_id, '') = $4 \
+             AND purged_at IS NULL LIMIT 1",
+        )
+        .bind(user_id.to_string())
+        .bind(name)
+        .bind(bucket_name)
+        .bind(folder_id.map(|f| f.to_string()).unwrap_or_default())
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to check file name: {e}")))?;
+
+        Ok(row.is_some())
     }
 
     /// Restore a soft-deleted user_file (set deleted_at back to NULL).
@@ -830,6 +947,29 @@ impl UserFileRepository {
         )
         .bind(&bucket_name)
         .bind(folder_id.map(|f| f.to_string()))
+        .bind(id.to_string())
+        .execute(pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to move user_file: {e}")))?
+        .rows_affected();
+        Ok(affected > 0)
+    }
+
+    /// Move a user_file to a different bucket/folder and repoint it at a new
+    /// physical file row (native layout materializes one row per path).
+    pub async fn update_bucket_folder_and_file(
+        pool: &PgPool,
+        id: Uuid,
+        bucket_name: Option<String>,
+        folder_id: Option<Uuid>,
+        file_id: Uuid,
+    ) -> AppResult<bool> {
+        let affected = sqlx::query(
+            "UPDATE user_files SET bucket_name = $1, folder_id = $2, file_id = $3 WHERE id = $4",
+        )
+        .bind(&bucket_name)
+        .bind(folder_id.map(|f| f.to_string()))
+        .bind(file_id.to_string())
         .bind(id.to_string())
         .execute(pool)
         .await

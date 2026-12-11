@@ -187,6 +187,7 @@ async fn main() {
         ),
         secrets,
         config: settings.clone(),
+        backup_lock: tokio::sync::Mutex::new(()),
     });
     // Access points configured before the secrets module existed read the
     // global instance; installing it here makes legacy readers consistent too.
@@ -201,6 +202,13 @@ async fn main() {
     let mirror_state = state.clone();
     tokio::spawn(async move {
         keystone::utils::workers::mirror::run_mirror_scheduler(mirror_state, mirror_shutdown).await;
+    });
+
+    // Scheduled bucket-backup jobs (indexer and/or ZIP into another bucket).
+    let backup_shutdown = shutdown_tx.subscribe();
+    let backup_state = state.clone();
+    tokio::spawn(async move {
+        keystone::utils::workers::backup::run_backup_scheduler(backup_state, backup_shutdown).await;
     });
 
     // axum's default body limit (2 MiB) would otherwise reject multipart
