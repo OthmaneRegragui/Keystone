@@ -178,6 +178,24 @@ pub struct FolderBreadcrumb {
     pub name: String,
 }
 
+/// Per-item cloud-sync state for the files page.
+///
+/// `enabled` is false when the bucket is plain local disk, in which case the
+/// UI hides the sync column entirely. States are `synced`, `pending` (saved
+/// locally but absent or outdated on the remote FTP server) or `missing`.
+#[derive(Debug, Serialize)]
+pub struct SyncStatusDto {
+    pub enabled: bool,
+    /// `"native"` or `"blake3"`; blake3 buckets have no folder/remote
+    /// correspondence, so `folders` is empty for them.
+    pub layout: String,
+    pub checked_at: DateTime<Utc>,
+    pub files: std::collections::HashMap<String, String>,
+    pub folders: std::collections::HashMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Flat folder list for building a tree on the client side.
 #[derive(Debug, Serialize)]
 pub struct FolderTreeItem {

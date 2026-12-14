@@ -1,7 +1,19 @@
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 use axum::body::Bytes;
 
 use crate::error::AppResult;
+
+/// One entry in a remote directory listing, used by the UI's cloud-sync
+/// indicators. Names are relative to the listed directory, not full keys.
+#[derive(Debug, Clone)]
+pub struct RemoteEntry {
+    pub name: String,
+    pub is_dir: bool,
+    /// `None` for directories or when the server did not report a size.
+    pub size: Option<u64>,
+}
 
 /// Backend-agnostic async storage trait.
 ///
@@ -35,6 +47,22 @@ pub trait StorageBackend: Send + Sync {
 
     /// The scheme prefix used by this backend (e.g. `"local"`).
     fn scheme(&self) -> &str;
+
+    /// List the *remote* copy of several backend-relative directories at once.
+    ///
+    /// Backends that keep a separate remote copy (FTP/FTPS) answer with one
+    /// entry list per directory; a directory that does not exist remotely maps
+    /// to an empty list. Plain local-disk backends return `Ok(None)`, which the
+    /// UI understands as "this bucket has no cloud copy".
+    ///
+    /// The default implementation keeps local backends source-compatible.
+    async fn remote_list_dirs(
+        &self,
+        dirs: &[String],
+    ) -> AppResult<Option<HashMap<String, Vec<RemoteEntry>>>> {
+        let _ = dirs;
+        Ok(None)
+    }
 }
 
 #[cfg(test)]

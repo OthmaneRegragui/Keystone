@@ -21,6 +21,7 @@
 //! than pooling connections, which keeps the implementation robust across
 //! restarts and idle timeouts.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -30,8 +31,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::error::{AppError, AppResult};
 use crate::storage::local::LocalFsBackend;
-use crate::utils::traits::StorageBackend;
+use crate::utils::traits::{RemoteEntry, StorageBackend};
 
+use suppaftp::list::{File as RemoteListFile, ListParser};
 use suppaftp::tokio::{
     AsyncFtpStream, AsyncRustlsConnector, AsyncRustlsFtpStream, ImplAsyncFtpStream, TokioTlsStream,
 };
@@ -130,8 +132,23 @@ impl FtpBackend {
         config: FtpConfig,
         delete_local_after_upload: bool,
     ) -> AppResult<Self> {
-        let local = LocalFsBackend::new(local_path)?;
+        let local_path = local_path.into();
+        let local = LocalFsBackend::new(local_path.clone())?;
         let remote_root = normalize_remote_base(&config.base_path);
+
+        // The single most useful line when a file cannot be found on the
+        // server: the exact remote root every write for this bucket lands
+        // under, next to the local staging directory it is mirrored from.
+        tracing::info!(
+            server = %config.addr(),
+            secure = config.secure,
+            passive = config.passive,
+            remote_root = %format!("/{}", remote_root),
+            staging = %local_path.display(),
+            delete_local_after_upload,
+            "FTP bucket storage configured"
+        );
+
         Ok(Self {
             local,
             config,
@@ -172,6 +189,33 @@ impl FtpBackend {
             Ok(rel)
         } else {
             Ok(format!("{}/{}", self.remote_root, rel))
+        }
+    }
+
+    /// Resolve a backend-relative *directory* key to its remote path. Unlike
+    /// `remote_path`, an empty key is valid and means the backend's remote
+    /// root itself, which is what the sync-status listing asks for at the top
+    /// of a bucket.
+    fn remote_dir_path(&self, dir: &str) -> AppResult<String> {
+        if dir.contains('\0') {
+            return Err(AppError::BadRequest("invalid directory key".into()));
+        }
+        let mut parts = Vec::new();
+        for seg in dir.split('/') {
+            match seg {
+                "" | "." => continue,
+                ".." => {
+                    return Err(AppError::BadRequest("path traversal not allowed".into()));
+                }
+                s => parts.push(s),
+            }
+        }
+        let rel = parts.join("/");
+        match (self.remote_root.is_empty(), rel.is_empty()) {
+            (true, true) => Ok(String::new()),
+            (true, false) => Ok(rel),
+            (false, true) => Ok(self.remote_root.clone()),
+            (false, false) => Ok(format!("{}/{}", self.remote_root, rel)),
         }
     }
 
@@ -282,6 +326,12 @@ where
         .transfer_type(FileType::Binary)
         .await
         .map_err(|e| AppError::Storage(format!("FTP TYPE I failed: {e}")))?;
+    tracing::debug!(
+        server = %cfg.addr(),
+        secure = cfg.secure,
+        passive = cfg.passive,
+        "FTP session logged in"
+    );
     Ok(())
 }
 
@@ -314,16 +364,38 @@ where
     // upload was dropped; servers without SIZE support cannot be verified and
     // are trusted as before.
     match stream.size(remote).await {
-        Ok(size) if size == data.len() => Ok(()),
-        Ok(size) => Err(AppError::Storage(format!(
-            "FTP upload of '{remote}' stored {size} of {} bytes",
-            data.len()
-        ))),
-        Err(e) if is_not_found(&e) => Err(AppError::Storage(format!(
-            "FTP upload of '{remote}' was accepted but the server did not keep the file; \
-             check that the connection's base path is inside the account's web root (htdocs)"
-        ))),
-        Err(_) => Ok(()),
+        Ok(size) if size == data.len() => {
+            tracing::debug!(remote = %format!("/{remote}"), size, "FTP upload verified via SIZE");
+            Ok(())
+        }
+        Ok(size) => {
+            tracing::warn!(
+                remote = %format!("/{remote}"),
+                sent = data.len(),
+                stored = size,
+                "FTP server kept a different number of bytes than were sent"
+            );
+            Err(AppError::Storage(format!(
+                "FTP upload of '{remote}' stored {size} of {} bytes",
+                data.len()
+            )))
+        }
+        Err(e) if is_not_found(&e) => {
+            tracing::error!(
+                remote = %format!("/{remote}"),
+                bytes = data.len(),
+                "FTP server acknowledged the upload but the file does not exist afterwards"
+            );
+            Err(AppError::Storage(format!(
+                "FTP upload of '{remote}' was accepted but the server did not keep the file; \
+                 check that the connection's base path is inside the account's web root (htdocs)"
+            )))
+        }
+        // Servers without SIZE support: the transfer itself succeeded.
+        Err(e) => {
+            tracing::debug!(remote = %format!("/{remote}"), %e, "FTP SIZE unsupported, cannot verify upload");
+            Ok(())
+        }
     }
 }
 
@@ -402,9 +474,12 @@ where
             path.push('/');
         }
         path.push_str(seg);
-        // Ignore failures: an existing directory is the common case, and a real
-        // problem resurfaces as a STOR error with a clearer message.
-        let _ = stream.mkdir(&path).await;
+        // Failures are normally "already exists", but a permission error or a
+        // path the host refuses to create is worth seeing in the logs when an
+        // upload goes missing; the STOR that follows reports the real error.
+        if let Err(error) = stream.mkdir(&path).await {
+            tracing::debug!(dir = %path, %error, "FTP MKD ignored");
+        }
     }
 }
 
@@ -421,6 +496,70 @@ fn is_not_found(e: &FtpError) -> bool {
     matches!(e, FtpError::UnexpectedResponse(r) if r.status == Status::FileUnavailable)
 }
 
+/// List one remote directory, preferring MLSD (RFC 3659) and falling back to
+/// LIST for servers that do not implement it. A missing directory is an empty
+/// listing, not an error: the sync indicator then shows the item as not yet
+/// uploaded.
+async fn list_remote_dir<T>(
+    stream: &mut ImplAsyncFtpStream<T>,
+    remote_dir: &str,
+) -> AppResult<Vec<RemoteEntry>>
+where
+    T: TokioTlsStream + Send,
+{
+    let arg = if remote_dir.is_empty() {
+        None
+    } else {
+        Some(remote_dir)
+    };
+
+    let (lines, machine_readable) = match stream.mlsd(arg).await {
+        Ok(lines) => (lines, true),
+        Err(e) if is_not_found(&e) => return Ok(Vec::new()),
+        Err(_) => match stream.list(arg).await {
+            Ok(lines) => (lines, false),
+            Err(e) if is_not_found(&e) => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(AppError::Storage(format!(
+                    "FTP listing of '{}' failed: {e}",
+                    if remote_dir.is_empty() {
+                        "/"
+                    } else {
+                        remote_dir
+                    }
+                )));
+            }
+        },
+    };
+
+    let entries = lines
+        .iter()
+        .filter_map(|line| {
+            let file = if machine_readable {
+                ListParser::parse_mlsd(line).ok()?
+            } else {
+                line.parse::<RemoteListFile>().ok()?
+            };
+            let name = file.name().to_string();
+            if name == "." || name == ".." || name.is_empty() {
+                return None;
+            }
+            let is_dir = file.is_directory();
+            Some(RemoteEntry {
+                name,
+                is_dir,
+                size: if is_dir {
+                    None
+                } else {
+                    Some(file.size() as u64)
+                },
+            })
+        })
+        .collect();
+
+    Ok(entries)
+}
+
 /// Normalise a user-supplied remote base path: strip surrounding slashes, drop
 /// `.`/empty segments and any `..` components.
 fn normalize_remote_base(raw: &str) -> String {
@@ -435,6 +574,13 @@ fn normalize_remote_base(raw: &str) -> String {
 impl StorageBackend for FtpBackend {
     async fn put(&self, key: &str, body: Bytes) -> AppResult<()> {
         let remote = self.remote_path(key)?;
+        let started = std::time::Instant::now();
+        tracing::info!(
+            server = %self.config.addr(),
+            remote = %format!("/{}", remote),
+            bytes = body.len(),
+            "FTP upload starting"
+        );
 
         // 1. Always stage locally first: this is the write that never loses data.
         self.local.put(key, body.clone()).await?;
@@ -444,12 +590,29 @@ impl StorageBackend for FtpBackend {
         let mut conn = self.open().await?;
         let upload = conn.upload(&remote, &body).await;
         conn.quit().await;
-        upload?;
+        if let Err(error) = upload {
+            tracing::error!(
+                server = %self.config.addr(),
+                remote = %format!("/{}", remote),
+                bytes = body.len(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                %error,
+                "FTP upload failed; the local staged copy was kept"
+            );
+            return Err(error);
+        }
 
         // 3. Optionally drop the local copy once it is safely on the server.
         if self.delete_local_after_upload {
             self.local.delete(key).await?;
         }
+        tracing::info!(
+            server = %self.config.addr(),
+            remote = %format!("/{}", remote),
+            bytes = body.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "FTP upload stored"
+        );
         Ok(())
     }
 
@@ -511,6 +674,49 @@ impl StorageBackend for FtpBackend {
 
     fn scheme(&self) -> &str {
         "ftp"
+    }
+
+    /// List the remote copy of several directories over a single connection so
+    /// the files page can show which items actually reached the server.
+    async fn remote_list_dirs(
+        &self,
+        dirs: &[String],
+    ) -> AppResult<Option<HashMap<String, Vec<RemoteEntry>>>> {
+        let mut listings = HashMap::with_capacity(dirs.len());
+        if dirs.is_empty() {
+            return Ok(Some(listings));
+        }
+
+        let mut conn = self.open().await?;
+        let mut failure: Option<AppError> = None;
+        for dir in dirs {
+            let remote_dir = match self.remote_dir_path(dir) {
+                Ok(path) => path,
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            };
+            let listed = match &mut conn {
+                FtpConn::Plain(stream) => list_remote_dir(stream, &remote_dir).await,
+                FtpConn::Secure(stream) => list_remote_dir(stream, &remote_dir).await,
+            };
+            match listed {
+                Ok(entries) => {
+                    listings.insert(dir.clone(), entries);
+                }
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+        conn.quit().await;
+
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(Some(listings)),
+        }
     }
 }
 

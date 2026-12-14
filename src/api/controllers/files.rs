@@ -1338,6 +1338,179 @@ pub async fn list_files(
     }))
 }
 
+/// Report, for the current folder, whether each file (and each subfolder) has
+/// reached the bucket's remote copy.
+///
+/// FTP-backed buckets keep a local staging copy and mirror to the server, so
+/// "does it exist remotely" is the only truthful sync signal. All directories
+/// are listed over a single FTP connection; a native bucket maps the folder
+/// tree directly to remote paths, while content-addressed buckets only get
+/// per-file states.
+pub async fn sync_status(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthUser,
+    Query(params): Query<ListFilesParams>,
+) -> AppResult<Json<SyncStatusDto>> {
+    auth_user.require_scope("files:read")?;
+    auth_user.require_bot_capability(BotCapability::List)?;
+    let bucket_name = params
+        .bucket
+        .as_deref()
+        .ok_or_else(|| AppError::BadRequest("bucket parameter is required".into()))?;
+    auth_user.require_bot_bucket(bucket_name)?;
+
+    let folder_id = params
+        .folder_id
+        .as_deref()
+        .and_then(|s| Uuid::parse_str(s).ok());
+
+    // A folder from another bucket would make the remote-path math wrong.
+    if let Some(fid) = folder_id {
+        let folder = FolderRepository::find_by_user_and_id(state.db.pool(), auth_user.user_id, fid)
+            .await?
+            .ok_or_else(|| AppError::NotFound("folder not found".into()))?;
+        if folder.bucket_name != bucket_name {
+            return Err(AppError::BadRequest(
+                "folder is in a different bucket than requested".into(),
+            ));
+        }
+    }
+
+    let bucket = BucketRepository::find_by_name(state.db.pool(), bucket_name)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("bucket '{bucket_name}' not found")))?;
+
+    let native = !bucket.uses_blake3();
+    let checked_at = chrono::Utc::now();
+    let disabled = |layout: &str| SyncStatusDto {
+        enabled: false,
+        layout: layout.to_string(),
+        checked_at,
+        files: std::collections::HashMap::new(),
+        folders: std::collections::HashMap::new(),
+        error: None,
+    };
+
+    let backend = {
+        let storage = state.storage.read().await;
+        match storage.get(&bucket.name) {
+            Some(backend) => backend,
+            None => return Ok(Json(disabled(&bucket.storage_layout))),
+        }
+    };
+
+    let rows =
+        StorageObjectRepository::list_folder_sync_rows(state.db.pool(), auth_user.user_id, bucket_name, folder_id)
+            .await?;
+    let subfolders =
+        FolderRepository::list_children(state.db.pool(), auth_user.user_id, bucket_name, folder_id)
+            .await?;
+
+    // Where this folder lives on the remote copy (native layout only). Empty
+    // folders have no file keys, so this is also what proves their existence.
+    let current_dir = if native {
+        let names = match folder_id {
+            Some(id) => FolderRepository::get_path(state.db.pool(), id)
+                .await?
+                .into_iter()
+                .map(|(_, name)| name)
+                .collect::<Vec<_>>(),
+            None => Vec::new(),
+        };
+        Some(crate::storage::layout::native_folder_prefix(
+            &auth_user.username,
+            &names,
+        )?)
+    } else {
+        None
+    };
+
+    // Collect the remote directories to list. Native folders collapse to one
+    // directory; content-addressed buckets spread over shard directories.
+    let mut dirs: Vec<String> = Vec::new();
+    let mut push_dir = |dir: &str| {
+        if !dirs.iter().any(|d| d == dir) && dirs.len() < 64 {
+            dirs.push(dir.to_string());
+        }
+    };
+    if let Some(dir) = current_dir.as_deref() {
+        push_dir(dir);
+    }
+    for row in &rows {
+        push_dir(parent_dir(&row.storage_path));
+    }
+
+    let listings = match backend.remote_list_dirs(&dirs).await {
+        Ok(Some(listings)) => listings,
+        Ok(None) => return Ok(Json(disabled(&bucket.storage_layout))),
+        Err(error) => {
+            tracing::warn!(%error, bucket = %bucket.name, "failed to list remote sync state");
+            return Ok(Json(SyncStatusDto {
+                enabled: true,
+                layout: bucket.storage_layout.clone(),
+                checked_at,
+                files: std::collections::HashMap::new(),
+                folders: std::collections::HashMap::new(),
+                error: Some(error.to_string()),
+            }));
+        }
+    };
+
+    let mut files = std::collections::HashMap::with_capacity(rows.len());
+    for row in &rows {
+        let dir = parent_dir(&row.storage_path);
+        let name = row
+            .storage_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(row.name.as_str());
+        let remote = listings.get(dir).and_then(|entries| {
+            entries
+                .iter()
+                .find(|entry| !entry.is_dir && entry.name == name)
+        });
+        let state = match remote {
+            // A size mismatch means the remote copy is stale, not synced.
+            Some(entry) if entry.size == Some(row.size.max(0) as u64) => "synced",
+            _ => "pending",
+        };
+        files.insert(row.user_file_id.clone(), state.to_string());
+    }
+
+    let mut folders = std::collections::HashMap::with_capacity(subfolders.len());
+    if native {
+        if let Some(dir) = current_dir.as_deref() {
+            let entries = listings.get(dir);
+            for folder in &subfolders {
+                let synced = entries.is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|entry| entry.is_dir && entry.name == folder.name)
+                });
+                folders.insert(
+                    folder.id.to_string(),
+                    if synced { "synced" } else { "pending" }.to_string(),
+                );
+            }
+        }
+    }
+
+    Ok(Json(SyncStatusDto {
+        enabled: true,
+        layout: bucket.storage_layout.clone(),
+        checked_at,
+        files,
+        folders,
+        error: None,
+    }))
+}
+
+/// Directory portion of a backend-relative storage key (`""` when the key has
+/// no separator, i.e. the backend root).
+fn parent_dir(key: &str) -> &str {
+    key.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("")
+}
+
 /// Get a single file's metadata. Ensures the file belongs to the current user.
 pub async fn get_file(
     State(state): State<Arc<AppState>>,

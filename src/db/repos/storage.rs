@@ -151,4 +151,44 @@ impl StorageObjectRepository {
 
         Ok(rows.into_iter().map(StorageObject::from).collect())
     }
+
+    /// Active files in one user folder together with their storage key for a
+    /// specific backend. Feeds the per-file cloud-sync indicators on the files
+    /// page; capped so one listing cannot fan out into unbounded remote checks.
+    pub async fn list_folder_sync_rows(
+        pool: &PgPool,
+        user_id: Uuid,
+        bucket: &str,
+        folder_id: Option<Uuid>,
+    ) -> AppResult<Vec<FolderSyncRow>> {
+        let folder = folder_id.map(|id| id.to_string()).unwrap_or_default();
+        let rows = sqlx::query_as::<_, FolderSyncRow>(
+            r#"SELECT uf.id AS user_file_id, f.original_name AS name, f.size, so.storage_path
+               FROM user_files uf
+               JOIN files f ON f.id = uf.file_id
+               JOIN storage_objects so ON so.file_id = uf.file_id AND so.backend = $2
+               WHERE uf.user_id = $1
+                 AND uf.bucket_name = $2
+                 AND uf.deleted_at IS NULL
+                 AND (($3 = '' AND uf.folder_id IS NULL) OR uf.folder_id = $3)
+               ORDER BY f.original_name ASC
+               LIMIT 500"#,
+        )
+        .bind(user_id.to_string())
+        .bind(bucket)
+        .bind(folder)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to list folder sync rows: {e}")))?;
+        Ok(rows)
+    }
+}
+
+/// A file in one user folder paired with its storage key on one backend.
+#[derive(Debug, sqlx::FromRow)]
+pub struct FolderSyncRow {
+    pub user_file_id: String,
+    pub name: String,
+    pub size: i64,
+    pub storage_path: String,
 }
