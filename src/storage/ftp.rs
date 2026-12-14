@@ -306,7 +306,25 @@ where
         .finish()
         .await
         .map_err(|e| AppError::Storage(format!("FTP upload of '{remote}' failed: {e}")))?;
-    Ok(())
+
+    // `finish()` only reports that the data connection closed cleanly. Shared
+    // hosts (InfinityFree/IFastNet among them) answer STOR with 226 and then
+    // silently discard data written outside the account's web root, so ask the
+    // server for the size it actually kept. A definitive "not found" means the
+    // upload was dropped; servers without SIZE support cannot be verified and
+    // are trusted as before.
+    match stream.size(remote).await {
+        Ok(size) if size == data.len() => Ok(()),
+        Ok(size) => Err(AppError::Storage(format!(
+            "FTP upload of '{remote}' stored {size} of {} bytes",
+            data.len()
+        ))),
+        Err(e) if is_not_found(&e) => Err(AppError::Storage(format!(
+            "FTP upload of '{remote}' was accepted but the server did not keep the file; \
+             check that the connection's base path is inside the account's web root (htdocs)"
+        ))),
+        Err(_) => Ok(()),
+    }
 }
 
 async fn ftp_download<T>(

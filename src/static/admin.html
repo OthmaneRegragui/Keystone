@@ -2081,7 +2081,11 @@
                                         <label class="block text-sm font-medium text-gray-700 mb-1">Remote base path</label>
                                         <input type="text" x-model="newConnection.ftp_base_path" placeholder="/ (login directory)"
                                             class="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500">
-                                        <p class="text-xs text-gray-400 mt-1">Each bucket is stored in its own subdirectory here.</p>
+                                        <p class="text-xs text-gray-400 mt-1">
+                                            Each bucket is stored in its own subdirectory here.
+                                            On shared hosting the path must be inside the account's web root (e.g. <span class="font-mono">/htdocs/BACKUP</span>):
+                                            writes to other directories are acknowledged and then silently discarded by the host.
+                                        </p>
                                     </div>
                                     <label class="flex items-center gap-2 text-sm text-gray-700">
                                         <input type="checkbox" x-model="newConnection.ftp_secure" class="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500">
