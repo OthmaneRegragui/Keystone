@@ -101,6 +101,8 @@
                 /* upload queue */
                 uploads: [],
                 uploadIdCounter: 0,
+                /* "Push to FTP": re-upload pending local files to the remote */
+                syncPushing: false,
                 autoHideTimer: null,
                 /* view */
                 viewMode: 'list',
@@ -360,8 +362,90 @@
                             }
                         });
                 },
+                /* Only buckets whose backend mirrors to a remote FTP server get
+                   the sync column, cloud icons and "Push to FTP" button. */
+                hasRemoteStorage: function() {
+                    var b = this.currentBucket();
+                    return !!(b && b.has_remote);
+                },
                 syncFileState: function(id) { return this.syncFiles[id] || ''; },
                 syncFolderState: function(id) { return this.syncFolders[id] || ''; },
+                /* Files visible now whose remote copy is missing or stale. */
+                pendingSyncCount: function() {
+                    var self = this;
+                    var count = 0;
+                    for (var i = 0; i < self.files.length; i++) {
+                        if (self.syncFiles[self.files[i].user_file_id] === 'pending') count++;
+                    }
+                    return count;
+                },
+                /* Upload every pending file in this folder to the FTP server,
+                   one at a time, showing progress in the uploads panel. */
+                pushPendingToFtp: function() {
+                    var self = this;
+                    if (self.syncPushing) return;
+                    var pending = [];
+                    for (var i = 0; i < self.files.length; i++) {
+                        var file = self.files[i];
+                        if (self.syncFiles[file.user_file_id] === 'pending') pending.push(file);
+                    }
+                    if (pending.length === 0) return;
+
+                    self.syncPushing = true;
+                    var queue = pending.map(function(file) {
+                        return {
+                            id: ++self.uploadIdCounter,
+                            fileId: file.user_file_id,
+                            name: file.name,
+                            file: null,
+                            sync: true,
+                            status: 'pending',
+                            progress: 0,
+                            error: '',
+                            uploadName: null,
+                            renameAttempt: false,
+                            overwrite: false
+                        };
+                    });
+                    self.uploads = self.uploads.concat(queue);
+                    self.refreshUploads();
+
+                    var index = 0;
+                    function next() {
+                        if (index >= queue.length) {
+                            self.syncPushing = false;
+                            self.refreshUploads();
+                            self.loadSyncStatus();
+                            self.scheduleAutoHide();
+                            return;
+                        }
+                        var entry = queue[index++];
+                        entry.status = 'uploading';
+                        self.refreshUploads();
+                        self.authFetch('/api/files/' + entry.fileId + '/push-to-ftp', { method: 'POST' })
+                            .then(function(r) {
+                                return r.json().then(function(body) { return { ok: r.ok, body: body }; });
+                            })
+                            .then(function(res) {
+                                if (res.ok) {
+                                    entry.status = 'done';
+                                    entry.progress = 100;
+                                } else {
+                                    entry.status = 'error';
+                                    entry.error = (res.body && res.body.detail) || 'Upload failed';
+                                }
+                                self.refreshUploads();
+                                next();
+                            })
+                            .catch(function() {
+                                entry.status = 'error';
+                                entry.error = 'Network error';
+                                self.refreshUploads();
+                                next();
+                            });
+                    }
+                    next();
+                },
                 syncIconPath: function(state) {
                     if (state === 'synced') return 'M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z';
                     if (state === 'pending') return 'M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12';
@@ -1685,6 +1769,17 @@
                             class="p-1.5 rounded-lg text-gray-500 hover:text-gray-700 hover:bg-gray-100 transition" title="New folder">
                             <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 13h6m-3-3v6m-9 1V7a2 2 0 012-2h6l2 2h6a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z"/></svg>
                         </button>
+                        <!-- Push pending local files to the FTP server -->
+                        <button x-show="hasRemoteStorage()" x-on:click="pushPendingToFtp()"
+                            :disabled="syncPushing || pendingSyncCount() === 0"
+                            :class="(syncPushing || pendingSyncCount() === 0) ? 'opacity-40 cursor-not-allowed' : 'hover:bg-indigo-50'"
+                            class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-sm font-medium text-indigo-700 bg-white border border-indigo-200 transition"
+                            :title="pendingSyncCount() > 0 ? 'Upload ' + pendingSyncCount() + ' local file' + (pendingSyncCount() === 1 ? '' : 's') + ' to the FTP server' : 'Everything in this folder is already on the FTP server'">
+                            <svg x-show="!syncPushing" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12"/></svg>
+                            <svg x-show="syncPushing" class="w-4 h-4 animate-spin" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
+                            <span class="hidden sm:inline" x-text="syncPushing ? 'Pushing…' : 'Push to FTP'"></span>
+                            <span x-show="pendingSyncCount() > 0" class="text-[10px] bg-indigo-100 text-indigo-700 px-1.5 py-0.5 rounded-full font-semibold" x-text="pendingSyncCount()"></span>
+                        </button>
                         <!-- Upload -->
                         <label class="p-1.5 rounded-lg text-white bg-indigo-600 hover:bg-indigo-700 transition cursor-pointer"
                             :class="(!currentBucket() || !currentBucket().can_upload) ? 'opacity-40 pointer-events-none' : ''"
@@ -1770,7 +1865,7 @@
                                 <th class="px-4 py-2 font-medium w-[14%]">Contain</th>
                                 <th class="px-4 py-2 font-medium w-[14%] hidden md:table-cell">Type</th>
                                 <th class="px-4 py-2 font-medium w-[12%] hidden md:table-cell">Modified</th>
-                                <th x-show="syncEnabled" class="px-4 py-2 font-medium w-[8%]" title="Whether the item is stored on the FTP server">Sync</th>
+                                <th x-show="hasRemoteStorage()" class="px-4 py-2 font-medium w-[8%]" title="Whether the item is stored on the FTP server">Sync</th>
                                 <th class="px-4 py-2 font-medium text-right w-[10%]">Actions</th>
                             </tr>
                         </thead>
@@ -1793,7 +1888,7 @@
                                     <td class="px-4 py-2.5 text-gray-400 text-xs">—</td>
                                     <td class="px-4 py-2.5 text-gray-400 text-xs hidden md:table-cell">Parent</td>
                                     <td class="px-4 py-2.5 text-gray-400 text-xs hidden md:table-cell">—</td>
-                                    <td x-show="syncEnabled" class="px-4 py-2.5 text-gray-300 text-xs">—</td>
+                                    <td x-show="hasRemoteStorage()" class="px-4 py-2.5 text-gray-300 text-xs">—</td>
                                     <td class="px-4 py-2.5 text-right"></td>
                                 </tr>
                             </template>
@@ -1833,7 +1928,7 @@
                                     <td class="px-4 py-2.5 text-gray-500 text-xs" x-text="(folder.file_count || 0) + ' files, ' + (folder.folder_count || 0) + ' folders'"></td>
                                     <td class="px-4 py-2.5 text-gray-400 text-xs hidden md:table-cell">Folder</td>
                                     <td class="px-4 py-2.5 text-gray-400 text-xs hidden md:table-cell" x-text="formatDate(folder.created_at)"></td>
-                                    <td x-show="syncEnabled" class="px-4 py-2.5">
+                                    <td x-show="hasRemoteStorage()" class="px-4 py-2.5">
                                         <span class="inline-flex items-center" :title="syncTitle(syncFolderState(folder.id), true)">
                                             <svg x-show="syncFolderState(folder.id) !== ''" class="w-4 h-4" :class="syncIconClass(syncFolderState(folder.id))" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" :d="syncIconPath(syncFolderState(folder.id))"/></svg>
                                             <svg x-show="syncFolderState(folder.id) === ''" class="w-4 h-4 text-gray-300 animate-spin" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"/></svg>
@@ -1908,7 +2003,7 @@
                                         }"
                                         x-text="fileTypeLabel(f.mime_type, f.name)"></td>
                                     <td class="px-4 py-2.5 text-gray-400 text-xs hidden md:table-cell" x-text="formatDate(f.created_at)"></td>
-                                    <td x-show="syncEnabled" class="px-4 py-2.5">
+                                    <td x-show="hasRemoteStorage()" class="px-4 py-2.5">
                                         <span class="inline-flex items-center" :title="syncTitle(syncFileState(f.user_file_id), false)">
                                             <svg x-show="syncFileState(f.user_file_id) !== ''" class="w-4 h-4" :class="syncIconClass(syncFileState(f.user_file_id))" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" :d="syncIconPath(syncFileState(f.user_file_id))"/></svg>
                                             <svg x-show="syncFileState(f.user_file_id) === ''" class="w-4 h-4 text-gray-300 animate-spin" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"/></svg>
@@ -1989,7 +2084,7 @@
                                     </div>
                                 </template>
                                 <p class="text-[10px] text-gray-400 mt-0.5" x-text="fmtBytes(folder.total_size) + ' · ' + (folder.file_count || 0) + ' files, ' + (folder.folder_count || 0) + ' folders'"></p>
-                                <span x-show="syncEnabled" class="absolute bottom-1.5 left-1.5 inline-flex items-center" :title="syncTitle(syncFolderState(folder.id), true)">
+                                <span x-show="hasRemoteStorage()" class="absolute bottom-1.5 left-1.5 inline-flex items-center" :title="syncTitle(syncFolderState(folder.id), true)">
                                     <svg x-show="syncFolderState(folder.id) !== ''" class="w-3.5 h-3.5" :class="syncIconClass(syncFolderState(folder.id))" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" :d="syncIconPath(syncFolderState(folder.id))"/></svg>
                                     <svg x-show="syncFolderState(folder.id) === ''" class="w-3.5 h-3.5 text-gray-300 animate-spin" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"/></svg>
                                 </span>
@@ -2047,7 +2142,7 @@
                                     </div>
                                 </template>
                                 <p class="text-[10px] text-gray-400 mt-0.5" x-text="fmtBytes(f.size)"></p>
-                                <span x-show="syncEnabled" class="absolute bottom-1.5 left-1.5 inline-flex items-center" :title="syncTitle(syncFileState(f.user_file_id), false)">
+                                <span x-show="hasRemoteStorage()" class="absolute bottom-1.5 left-1.5 inline-flex items-center" :title="syncTitle(syncFileState(f.user_file_id), false)">
                                     <svg x-show="syncFileState(f.user_file_id) !== ''" class="w-3.5 h-3.5" :class="syncIconClass(syncFileState(f.user_file_id))" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" :d="syncIconPath(syncFileState(f.user_file_id))"/></svg>
                                     <svg x-show="syncFileState(f.user_file_id) === ''" class="w-3.5 h-3.5 text-gray-300 animate-spin" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"/></svg>
                                 </span>
@@ -2565,7 +2660,7 @@
                                     <span class="text-xs text-gray-900 truncate" x-text="u.name" :title="u.name"></span>
                                 </div>
                                 <div class="flex items-center gap-2 shrink-0 ml-2">
-                                    <span class="text-[10px] text-gray-400" x-show="u.status === 'uploading'" x-text="u.progress + '%'"></span>
+                                    <span class="text-[10px] text-gray-400" x-show="u.status === 'uploading' && !u.sync" x-text="u.progress + '%'"></span>
                                     <span class="text-[10px] text-green-500 font-medium" x-show="u.status === 'done'">Done</span>
                                     <span class="text-[10px] text-amber-600 font-medium" x-show="u.status === 'duplicate'">Already exists</span>
                                     <button x-on:click="removeUpload(u.id)" class="p-0.5 rounded text-gray-300 hover:text-gray-500 hover:bg-gray-100 transition">

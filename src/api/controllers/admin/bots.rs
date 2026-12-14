@@ -211,14 +211,30 @@ pub async fn list_bot_owner_buckets(
 
     let buckets = BucketRepository::list_accessible_to_user(state.db.pool(), &owner_id.to_string())
         .await?;
+    let remote_buckets: std::collections::HashSet<String> = {
+        let storage = state.storage.read().await;
+        buckets
+            .iter()
+            .filter(|b| {
+                storage
+                    .get(&b.name)
+                    .is_some_and(|backend| backend.scheme() == "ftp")
+            })
+            .map(|b| b.name.clone())
+            .collect()
+    };
     let dtos = buckets
         .into_iter()
-        .map(|b| UserBucketDto {
-            id: b.id,
-            name: b.name,
-            can_upload: b.can_upload,
-            can_download: b.can_download,
-            user_storage_limit: b.user_storage_limit,
+        .map(|b| {
+            let has_remote = remote_buckets.contains(&b.name);
+            UserBucketDto {
+                id: b.id,
+                name: b.name,
+                can_upload: b.can_upload,
+                can_download: b.can_download,
+                user_storage_limit: b.user_storage_limit,
+                has_remote,
+            }
         })
         .collect();
 

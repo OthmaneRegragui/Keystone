@@ -1511,6 +1511,86 @@ fn parent_dir(key: &str) -> &str {
     key.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("")
 }
 
+/// Re-upload one file from the bucket's local staging area to its remote FTP
+/// server. Used by the "Push to FTP" button for files whose sync state is
+/// `pending` (saved locally but missing or stale on the server).
+pub async fn push_to_ftp(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthUser,
+    Path(id): Path<Uuid>,
+) -> AppResult<Json<MessageResponse>> {
+    auth_user.require_scope("files:write")?;
+    auth_user.require_bot_capability(BotCapability::Upload)?;
+    // id is the user_file id
+    let user_file = UserFileRepository::find_by_user_and_id(state.db.pool(), auth_user.user_id, id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("file not found".into()))?;
+
+    require_bot_file_access(&state, &auth_user, &user_file).await?;
+
+    let bucket_name = user_file
+        .bucket_name
+        .clone()
+        .ok_or_else(|| AppError::BadRequest("file is not in a bucket".into()))?;
+    let accessible = accessible_buckets(&state, auth_user.user_id).await?;
+    if !can_upload_on(&accessible, &bucket_name) {
+        return Err(AppError::Forbidden(format!(
+            "upload not permitted for bucket '{bucket_name}'"
+        )));
+    }
+
+    let objects = StorageObjectRepository::find_by_file_id(state.db.pool(), user_file.file_id).await?;
+    let storage_path = objects
+        .iter()
+        .find(|object| object.backend == bucket_name)
+        .map(|object| object.storage_path.clone())
+        .ok_or_else(|| AppError::NotFound("no stored object for this bucket".into()))?;
+
+    let backend = {
+        let storage = state.storage.read().await;
+        match storage.get(&bucket_name) {
+            Some(backend) => backend,
+            None => {
+                return Err(AppError::BadRequest(format!(
+                    "bucket '{bucket_name}' has no storage backend"
+                )))
+            }
+        }
+    };
+
+    // Local-only buckets have no remote copy to push to.
+    if backend.remote_list_dirs(&[]).await?.is_none() {
+        return Err(AppError::BadRequest(format!(
+            "bucket '{bucket_name}' has no remote FTP copy"
+        )));
+    }
+
+    // `get` prefers the locally staged copy, so this reads from disk when the
+    // file only exists locally; `put` rewrites the staged copy and mirrors it
+    // to the FTP server, verifying the stored size.
+    let data = backend.get(&storage_path).await?.ok_or_else(|| {
+        AppError::NotFound(
+            "the local staged copy is missing; the file cannot be re-uploaded".into(),
+        )
+    })?;
+    let bytes = data.len();
+    backend.put(&storage_path, data).await?;
+
+    tracing::info!(
+        user_file_id = %user_file.id,
+        bucket = %bucket_name,
+        key = %storage_path,
+        bytes,
+        "pushed locally staged file to the FTP server"
+    );
+    Ok(Json(MessageResponse {
+        message: format!(
+            "'{}' uploaded to the FTP server ({bytes} bytes)",
+            user_file.original_name
+        ),
+    }))
+}
+
 /// Get a single file's metadata. Ensures the file belongs to the current user.
 pub async fn get_file(
     State(state): State<Arc<AppState>>,
@@ -1830,14 +1910,31 @@ pub async fn list_user_buckets(
         None => buckets,
     };
 
+    let remote_buckets: std::collections::HashSet<String> = {
+        let storage = state.storage.read().await;
+        buckets
+            .iter()
+            .filter(|b| {
+                storage
+                    .get(&b.name)
+                    .is_some_and(|backend| backend.scheme() == "ftp")
+            })
+            .map(|b| b.name.clone())
+            .collect()
+    };
+
     let dtos: Vec<UserBucketDto> = buckets
         .into_iter()
-        .map(|b| UserBucketDto {
-            id: b.id,
-            name: b.name,
-            can_upload: b.can_upload,
-            can_download: b.can_download,
-            user_storage_limit: b.user_storage_limit,
+        .map(|b| {
+            let has_remote = remote_buckets.contains(&b.name);
+            UserBucketDto {
+                id: b.id,
+                name: b.name,
+                can_upload: b.can_upload,
+                can_download: b.can_download,
+                user_storage_limit: b.user_storage_limit,
+                has_remote,
+            }
         })
         .collect();
 

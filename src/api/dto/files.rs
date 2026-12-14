@@ -85,6 +85,9 @@ pub struct UserBucketDto {
     pub can_upload: bool,
     pub can_download: bool,
     pub user_storage_limit: i64,
+    /// True when the bucket's backend mirrors writes to a remote server (FTP).
+    /// The files page uses this to show the cloud-sync icons and push button.
+    pub has_remote: bool,
 }
 
 // ── Folder DTOs ──
