@@ -76,6 +76,32 @@ fn default_true() -> bool {
     true
 }
 
+/// Parse a stored `connections.config` document into an `FtpConfig`, decrypting
+/// the `password` field if it carries an `enc:v1:` envelope.
+///
+/// The password is encrypted *inside* the JSON document (see
+/// `utils::secrets`), so decrypting the whole config string would be a no-op:
+/// the envelope has to be unwrapped field-by-field. Legacy plaintext passwords
+/// pass through unchanged.
+pub fn parse_stored_config(
+    config_json: &str,
+    secrets: &crate::utils::secrets::Secrets,
+) -> AppResult<FtpConfig> {
+    let mut value: serde_json::Value = serde_json::from_str(config_json)
+        .map_err(|e| AppError::Validation(format!("invalid FTP settings: {e}")))?;
+    if let Some(envelope) = value
+        .get("password")
+        .and_then(|p| p.as_str())
+        .filter(|p| p.starts_with(crate::utils::secrets::ENVELOPE_PREFIX))
+        .map(str::to_string)
+    {
+        let plaintext = secrets.decrypt(&envelope)?;
+        value["password"] = serde_json::Value::String(plaintext);
+    }
+    serde_json::from_value(value)
+        .map_err(|e| AppError::Validation(format!("invalid FTP settings: {e}")))
+}
+
 impl FtpConfig {
     /// Human-readable `host:port` for log/error messages.
     fn addr(&self) -> String {
@@ -570,6 +596,41 @@ mod tests {
         assert_eq!(parent_dir("a/b/c"), Some("a/b"));
         assert_eq!(parent_dir("/a/b"), Some("/a"));
         assert_eq!(parent_dir("/a"), None);
+    }
+
+    #[test]
+    fn parse_stored_config_decrypts_password_envelope() {
+        let secrets =
+            crate::utils::secrets::Secrets::from_token("test-token-very-long-enough-1234");
+        let config = FtpConfig {
+            host: "ftp.example.com".into(),
+            port: 2121,
+            username: "if0_123".into(),
+            password: "s3cr3t".into(),
+            base_path: "/backup".into(),
+            secure: false,
+            passive: true,
+            verify_cert: true,
+        };
+        let mut value = serde_json::to_value(&config).unwrap();
+        value["password"] =
+            serde_json::Value::String(secrets.encrypt(&config.password).unwrap());
+        let stored = serde_json::to_string(&value).unwrap();
+
+        let parsed = parse_stored_config(&stored, &secrets).unwrap();
+        assert_eq!(parsed.password, "s3cr3t");
+        assert_eq!(parsed.host, "ftp.example.com");
+        assert_eq!(parsed.username, "if0_123");
+        assert_eq!(parsed.base_path, "/backup");
+    }
+
+    #[test]
+    fn parse_stored_config_keeps_legacy_plaintext_password() {
+        let secrets =
+            crate::utils::secrets::Secrets::from_token("test-token-very-long-enough-1234");
+        let stored = r#"{"host":"h","port":21,"username":"u","password":"plain","base_path":"","secure":false,"passive":true,"verify_cert":true}"#;
+        let parsed = parse_stored_config(stored, &secrets).unwrap();
+        assert_eq!(parsed.password, "plain");
     }
 
     #[test]

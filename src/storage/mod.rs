@@ -45,15 +45,11 @@ pub fn build_backend(
 
     match (owning_path, connection) {
         (Some(sp), Some(conn)) if conn.is_ftp() => {
-            // The FTP password is encrypted at rest (see `utils::secrets`);
-            // decrypt it before the config is used. Legacy plaintext rows
-            // written by older builds pass through unchanged.
-            let stored = secrets.decrypt(&conn.config)?;
-            let mut config: ftp::FtpConfig = serde_json::from_str(&stored).map_err(|e| {
-                AppError::Validation(format!(
-                    "connection '{}' has invalid FTP settings: {e}",
-                    conn.name
-                ))
+            // The FTP password is encrypted at rest inside the config JSON (see
+            // `utils::secrets`); unwrap the password field before parsing. Legacy
+            // plaintext rows written by older builds pass through unchanged.
+            let mut config = ftp::parse_stored_config(&conn.config, secrets).map_err(|e| {
+                AppError::Validation(format!("connection '{}': {e}", conn.name))
             })?;
             if config.host.trim().is_empty() {
                 return Err(AppError::Validation(format!(

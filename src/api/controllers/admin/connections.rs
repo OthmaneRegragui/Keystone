@@ -76,12 +76,7 @@ pub async fn check_connection(
                     connection.connection_type
                 )));
             }
-            serde_json::from_str::<crate::storage::ftp::FtpConfig>(&decrypt_config_password(&state, &connection.config)?).map_err(|e| {
-                AppError::Internal(format!(
-                    "connection '{}' has invalid settings: {e}",
-                    connection.name
-                ))
-            })?
+            crate::storage::ftp::parse_stored_config(&connection.config, &state.secrets)?
         }
         None => {
             // Inline settings from the request body: never persisted, so they
@@ -146,20 +141,3 @@ fn encrypt_config_password(state: &AppState, config_json: &str) -> AppResult<Str
         .map_err(|e| AppError::Internal(format!("failed to serialise connection settings: {e}")))
 }
 
-/// Decrypt the FTP password envelope inside a stored config JSON before the
-/// config is used to open a connection. Legacy plaintext values pass through.
-fn decrypt_config_password(state: &AppState, config_json: &str) -> AppResult<String> {
-    let mut value: serde_json::Value = serde_json::from_str(config_json)
-        .map_err(|e| AppError::Internal(format!("connection settings are not valid JSON: {e}")))?;
-    let enveloped = value
-        .get("password")
-        .and_then(|p| p.as_str())
-        .is_some_and(|p| p.starts_with(crate::utils::secrets::ENVELOPE_PREFIX));
-    if enveloped {
-        let password = value.get("password").and_then(|p| p.as_str()).unwrap_or("");
-        let decrypted = state.secrets.decrypt(password)?;
-        value["password"] = serde_json::Value::String(decrypted);
-    }
-    serde_json::to_string(&value)
-        .map_err(|e| AppError::Internal(format!("failed to serialise connection settings: {e}")))
-}
