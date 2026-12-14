@@ -256,7 +256,12 @@
                 backupPathAuto: true,
                 backupOwners: [],
                 backupOwnersLoading: false,
-                backupForm: { name: '', source_bucket: '', target_bucket: '', owner_user_id: '', target_path: '', include_index: true, include_zip: true, skip_unchanged: true, schedule_time: '00:00', enabled: true },
+                backupForm: { name: '', source_bucket: '', target_bucket: '', owner_user_id: '', target_path: '', include_index: true, include_zip: true, skip_unchanged: true, schedule_freq: 'daily', schedule_day: 0, schedule_hour: 0, schedule_minute: 0, enabled: true },
+                hourOptions: Array.from({ length: 24 }, function(_, i) { return i; }),
+                minuteOptions: Array.from({ length: 60 }, function(_, i) { return i; }),
+                weekdayOptions: [0, 1, 2, 3, 4, 5, 6],
+                weekdayLabels: ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'],
+                monthDayOptions: Array.from({ length: 31 }, function(_, i) { return i + 1; }),
                 setTab: function(t) {
                     this.tab = t;
                     var url = new URL(window.location);
@@ -545,7 +550,7 @@
                         });
                 },
                 blankBackup: function() {
-                    return { name: '', source_bucket: '', target_bucket: '', owner_user_id: '', target_path: '', include_index: true, include_zip: true, skip_unchanged: true, schedule_time: '00:00', enabled: true };
+                    return { name: '', source_bucket: '', target_bucket: '', owner_user_id: '', target_path: '', include_index: true, include_zip: true, skip_unchanged: true, schedule_freq: 'daily', schedule_day: 0, schedule_hour: 0, schedule_minute: 0, enabled: true };
                 },
                 openAddBackup: function() {
                     this.editingBackup = null;
@@ -569,7 +574,12 @@
                         include_index: job.include_index,
                         include_zip: job.include_zip,
                         skip_unchanged: job.skip_unchanged,
-                        schedule_time: job.schedule_time,
+                        schedule_freq: job.schedule_freq || 'daily',
+                        schedule_day: job.schedule_day != null
+                            ? job.schedule_day
+                            : ((job.schedule_freq === 'monthly') ? 1 : 0),
+                        schedule_hour: parseInt((job.schedule_time || '00:00').split(':')[0], 10) || 0,
+                        schedule_minute: parseInt((job.schedule_time || '00:00').split(':')[1], 10) || 0,
                         enabled: job.enabled
                     };
                     this.showBackupModal = true;
@@ -632,6 +642,32 @@
                     // Mirrors the worker: one dated folder per successful run.
                     return './' + path + '/<YYYY-MM-DD-HH-MM-SS>/' + source + '-index.json, ' + source + '.zip';
                 },
+                pad2: function(n) {
+                    n = parseInt(n, 10) || 0;
+                    return (n < 10 ? '0' : '') + n;
+                },
+                // Weekly/monthly jobs need a day that exists in their own range;
+                // switching frequency resets a now-out-of-range selection.
+                onBackupFreqChange: function() {
+                    var f = this.backupForm;
+                    if (f.schedule_freq === 'weekly') {
+                        if (!(f.schedule_day >= 0 && f.schedule_day <= 6)) f.schedule_day = 1;
+                    } else if (f.schedule_freq === 'monthly') {
+                        if (!(f.schedule_day >= 1 && f.schedule_day <= 31)) f.schedule_day = 1;
+                    } else {
+                        f.schedule_day = 0;
+                    }
+                },
+                backupScheduleLabel: function(job) {
+                    var time = job.schedule_time + ' UTC';
+                    if (job.schedule_freq === 'weekly') {
+                        return 'Weekly on ' + (this.weekdayLabels[job.schedule_day] || '?') + ', ' + time;
+                    }
+                    if (job.schedule_freq === 'monthly') {
+                        return 'Monthly on day ' + job.schedule_day + ', ' + time;
+                    }
+                    return 'Daily, ' + time;
+                },
                 backupPayload: function() {
                     var f = this.backupForm;
                     return {
@@ -643,7 +679,9 @@
                         include_index: !!f.include_index,
                         include_zip: !!f.include_zip,
                         skip_unchanged: !!f.skip_unchanged,
-                        schedule_time: f.schedule_time,
+                        schedule_freq: f.schedule_freq,
+                        schedule_day: f.schedule_freq === 'daily' ? null : Number(f.schedule_day),
+                        schedule_time: this.pad2(f.schedule_hour) + ':' + this.pad2(f.schedule_minute),
                         enabled: !!f.enabled
                     };
                 },
@@ -722,6 +760,8 @@
                         include_index: job.include_index,
                         include_zip: job.include_zip,
                         skip_unchanged: job.skip_unchanged,
+                        schedule_freq: job.schedule_freq || 'daily',
+                        schedule_day: job.schedule_day,
                         schedule_time: job.schedule_time,
                         enabled: !job.enabled
                     };
@@ -2328,7 +2368,7 @@
                     <div class="flex items-center justify-between gap-3">
                         <div>
                             <p class="text-sm text-gray-500">Scheduled snapshots of a bucket into another bucket. Each run saves an indexer (JSON) and/or a ZIP archive as files owned by the selected user, in a new dated folder under the path you choose.</p>
-                            <p class="text-xs text-gray-400 mt-1">Runs daily in UTC. Enable <span class="font-medium">Skip when unchanged</span> to keep the previous snapshot untouched (and write nothing) when nothing in the source bucket changed.</p>
+                            <p class="text-xs text-gray-400 mt-1">Runs on the schedule you choose, in UTC. Enable <span class="font-medium">Skip when unchanged</span> to keep the previous snapshot untouched (and write nothing) when nothing in the source bucket changed.</p>
                         </div>
                         <button x-on:click="openAddBackup()" class="bg-indigo-600 text-white px-4 py-2 rounded-lg text-sm font-medium hover:bg-indigo-700 transition shrink-0">
                             Add Backup Job
@@ -2419,10 +2459,59 @@
                                     </span>
                                 </label>
                                 <div>
-                                    <label class="block text-sm font-medium text-gray-700 mb-1">Start time (UTC)</label>
-                                    <input type="time" x-model="backupForm.schedule_time"
-                                        class="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500">
-                                    <p class="text-xs text-gray-400 mt-1">The job runs every day at this time.</p>
+                                    <label class="block text-sm font-medium text-gray-700 mb-2">Schedule (UTC)</label>
+                                    <div class="grid grid-cols-2 gap-3">
+                                        <div>
+                                            <label class="block text-xs text-gray-500 mb-1">Repeat</label>
+                                            <select x-model="backupForm.schedule_freq" x-on:change="onBackupFreqChange()"
+                                                class="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500">
+                                                <option value="daily">Every day</option>
+                                                <option value="weekly">Every week</option>
+                                                <option value="monthly">Every month</option>
+                                            </select>
+                                        </div>
+                                        <div x-show="backupForm.schedule_freq !== 'daily'">
+                                            <label class="block text-xs text-gray-500 mb-1"
+                                                x-text="backupForm.schedule_freq === 'weekly' ? 'Day of week' : 'Day of month'"></label>
+                                            <select x-show="backupForm.schedule_freq === 'weekly'" x-model.number="backupForm.schedule_day"
+                                                class="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500">
+                                                <template x-for="d in weekdayOptions" :key="'bk-wd-' + d">
+                                                    <option :value="d" x-text="weekdayLabels[d]"></option>
+                                                </template>
+                                            </select>
+                                            <select x-show="backupForm.schedule_freq === 'monthly'" x-model.number="backupForm.schedule_day"
+                                                class="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500">
+                                                <template x-for="d in monthDayOptions" :key="'bk-md-' + d">
+                                                    <option :value="d" x-text="d"></option>
+                                                </template>
+                                            </select>
+                                        </div>
+                                    </div>
+                                    <div class="grid grid-cols-2 gap-3 mt-3">
+                                        <div>
+                                            <label class="block text-xs text-gray-500 mb-1">Hour</label>
+                                            <select x-model.number="backupForm.schedule_hour"
+                                                class="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500">
+                                                <template x-for="h in hourOptions" :key="'bk-h-' + h">
+                                                    <option :value="h" x-text="pad2(h) + ':00'"></option>
+                                                </template>
+                                            </select>
+                                        </div>
+                                        <div>
+                                            <label class="block text-xs text-gray-500 mb-1">Minute</label>
+                                            <select x-model.number="backupForm.schedule_minute"
+                                                class="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500">
+                                                <template x-for="m in minuteOptions" :key="'bk-m-' + m">
+                                                    <option :value="m" x-text="pad2(m)"></option>
+                                                </template>
+                                            </select>
+                                        </div>
+                                    </div>
+                                    <p class="text-xs text-gray-400 mt-1">
+                                        <span x-show="backupForm.schedule_freq === 'daily'">The job runs every day at this time.</span>
+                                        <span x-show="backupForm.schedule_freq === 'weekly'">The job runs once a week on the selected weekday.</span>
+                                        <span x-show="backupForm.schedule_freq === 'monthly'">The job runs once a month; on short months a day past the end runs on the last day.</span>
+                                    </p>
                                 </div>
                                 <label class="flex items-center gap-2 text-sm text-gray-700">
                                     <input type="checkbox" x-model="backupForm.enabled" class="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500">
@@ -2475,7 +2564,7 @@
                                             </div>
                                         </td>
                                         <td class="px-4 py-3 text-gray-600">
-                                            <div class="font-mono text-xs" x-text="job.schedule_time + ' UTC'"></div>
+                                            <div class="font-mono text-xs" x-text="backupScheduleLabel(job)"></div>
                                             <div class="text-xs text-gray-400" x-text="job.enabled ? 'Next: ' + fmtDateTime(job.next_run_at) : 'Paused'"></div>
                                         </td>
                                         <td class="px-4 py-3">

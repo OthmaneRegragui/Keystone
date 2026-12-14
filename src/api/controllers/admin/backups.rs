@@ -16,7 +16,7 @@ use crate::db::repos::{BackupJobRepository, BucketRepository, UserRepository};
 use crate::dto::*;
 use crate::error::{AppError, AppResult};
 use crate::utils::names::validate_component_name;
-use crate::utils::schedule::{next_run_after, parse_schedule_time};
+use crate::utils::schedule::{next_run_after_spec, parse_schedule_time};
 use crate::AppState;
 
 const MAX_JOB_NAME_LEN: usize = 200;
@@ -118,16 +118,54 @@ async fn validate_owner(
     Ok(id)
 }
 
-fn validate_schedule(schedule_time: &str) -> AppResult<String> {
-    parse_schedule_time(schedule_time).map_err(AppError::Validation)?;
-    Ok(schedule_time.trim().to_string())
+/// Validate the repeat frequency, optional day and UTC start time. Returns the
+/// normalised `(frequency, day)` pair where daily jobs always carry `None`.
+fn validate_schedule(
+    freq: &str,
+    day: Option<i32>,
+    schedule_time: &str,
+) -> AppResult<(String, Option<i32>)> {
+    let freq = freq.trim().to_ascii_lowercase();
+    let time = parse_schedule_time(schedule_time).map_err(AppError::Validation)?;
+    let _ = time;
+    let day = match freq.as_str() {
+        "daily" => None,
+        "weekly" => match day {
+            Some(d) if (0..=6).contains(&d) => Some(d),
+            _ => {
+                return Err(AppError::Validation(
+                    "weekly schedule needs a weekday between 0 (Sunday) and 6 (Saturday)".into(),
+                ))
+            }
+        },
+        "monthly" => match day {
+            Some(d) if (1..=31).contains(&d) => Some(d),
+            _ => {
+                return Err(AppError::Validation(
+                    "monthly schedule needs a day of month between 1 and 31".into(),
+                ))
+            }
+        },
+        other => {
+            return Err(AppError::Validation(format!(
+                "schedule frequency '{other}' must be daily, weekly or monthly"
+            )))
+        }
+    };
+    Ok((freq, day))
 }
 
-fn schedule_next(schedule_time: &str, enabled: bool) -> AppResult<Option<String>> {
+fn schedule_next(
+    freq: &str,
+    day: Option<i32>,
+    schedule_time: &str,
+    enabled: bool,
+) -> AppResult<Option<String>> {
     if !enabled {
         return Ok(None);
     }
-    let next = next_run_after(schedule_time, Utc::now()).map_err(AppError::Validation)?;
+    let next = next_run_after_spec(freq, day, schedule_time, Utc::now())
+        .map_err(AppError::Validation)?;
     Ok(Some(next.to_rfc3339()))
 }
 
@@ -195,8 +233,10 @@ pub async fn create_backup_job(
     let owner_user_id =
         validate_owner(&state, &body.owner_user_id, &body.target_bucket).await?;
     let target_path = validate_target_path(&body.target_path, &body.source_bucket)?;
-    let schedule_time = validate_schedule(&body.schedule_time)?;
-    let next_run_at = schedule_next(&schedule_time, body.enabled)?;
+    let (schedule_freq, schedule_day) =
+        validate_schedule(&body.schedule_freq, body.schedule_day, &body.schedule_time)?;
+    let schedule_time = body.schedule_time.trim().to_string();
+    let next_run_at = schedule_next(&schedule_freq, schedule_day, &schedule_time, body.enabled)?;
 
     let job = BackupJobRepository::create(
         state.db.pool(),
@@ -210,6 +250,8 @@ pub async fn create_backup_job(
             include_index: body.include_index,
             include_zip: body.include_zip,
             skip_unchanged: body.skip_unchanged,
+            schedule_freq,
+            schedule_day,
             schedule_time,
             enabled: body.enabled,
             next_run_at,
@@ -218,8 +260,14 @@ pub async fn create_backup_job(
     .await?;
 
     info!(
-        "admin {} created backup job '{}' ({} -> {}, daily {})",
-        auth.username, job.name, job.source_bucket, job.target_bucket, job.schedule_time
+        "admin {} created backup job '{}' ({} -> {}, {} {:?} {})",
+        auth.username,
+        job.name,
+        job.source_bucket,
+        job.target_bucket,
+        job.schedule_freq,
+        job.schedule_day,
+        job.schedule_time
     );
     Ok(Json(BackupJobDto::from(job)))
 }
@@ -248,8 +296,10 @@ pub async fn update_backup_job(
     let owner_user_id =
         validate_owner(&state, &body.owner_user_id, &body.target_bucket).await?;
     let target_path = validate_target_path(&body.target_path, &body.source_bucket)?;
-    let schedule_time = validate_schedule(&body.schedule_time)?;
-    let next_run_at = schedule_next(&schedule_time, body.enabled)?;
+    let (schedule_freq, schedule_day) =
+        validate_schedule(&body.schedule_freq, body.schedule_day, &body.schedule_time)?;
+    let schedule_time = body.schedule_time.trim().to_string();
+    let next_run_at = schedule_next(&schedule_freq, schedule_day, &schedule_time, body.enabled)?;
 
     let job = BackupJobRepository::update(
         state.db.pool(),
@@ -263,6 +313,8 @@ pub async fn update_backup_job(
             include_index: body.include_index,
             include_zip: body.include_zip,
             skip_unchanged: body.skip_unchanged,
+            schedule_freq,
+            schedule_day,
             schedule_time,
             enabled: body.enabled,
             next_run_at,

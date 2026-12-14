@@ -16,6 +16,8 @@ pub struct NewBackupJob {
     pub include_index: bool,
     pub include_zip: bool,
     pub skip_unchanged: bool,
+    pub schedule_freq: String,
+    pub schedule_day: Option<i32>,
     pub schedule_time: String,
     pub enabled: bool,
     pub next_run_at: Option<String>,
@@ -30,6 +32,8 @@ pub struct BackupJobChanges {
     pub include_index: bool,
     pub include_zip: bool,
     pub skip_unchanged: bool,
+    pub schedule_freq: String,
+    pub schedule_day: Option<i32>,
     pub schedule_time: String,
     pub enabled: bool,
     pub next_run_at: Option<String>,
@@ -68,8 +72,9 @@ impl BackupJobRepository {
             r#"INSERT INTO backup_jobs
                    (id, name, source_bucket, target_bucket, target_path,
                     owner_user_id, include_index, include_zip, skip_unchanged,
-                    schedule_time, enabled, next_run_at, created_at, updated_at)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13)"#,
+                    schedule_freq, schedule_day, schedule_time, enabled,
+                    next_run_at, created_at, updated_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15)"#,
         )
         .bind(id.to_string())
         .bind(job.name)
@@ -80,6 +85,8 @@ impl BackupJobRepository {
         .bind(job.include_index)
         .bind(job.include_zip)
         .bind(job.skip_unchanged)
+        .bind(job.schedule_freq)
+        .bind(job.schedule_day)
         .bind(job.schedule_time)
         .bind(job.enabled)
         .bind(job.next_run_at)
@@ -124,8 +131,10 @@ impl BackupJobRepository {
             r#"UPDATE backup_jobs
                SET name = $2, source_bucket = $3, target_bucket = $4,
                    target_path = $5, owner_user_id = $6, include_index = $7,
-                   include_zip = $8, skip_unchanged = $9, schedule_time = $10,
-                   enabled = $11, next_run_at = $12, updated_at = $13
+                   include_zip = $8, skip_unchanged = $9,
+                   schedule_freq = $10, schedule_day = $11,
+                   schedule_time = $12, enabled = $13, next_run_at = $14,
+                   updated_at = $15
                WHERE id = $1"#,
         )
         .bind(id.to_string())
@@ -137,6 +146,8 @@ impl BackupJobRepository {
         .bind(changes.include_index)
         .bind(changes.include_zip)
         .bind(changes.skip_unchanged)
+        .bind(changes.schedule_freq)
+        .bind(changes.schedule_day)
         .bind(changes.schedule_time)
         .bind(changes.enabled)
         .bind(changes.next_run_at)
@@ -278,12 +289,12 @@ impl BackupJobRepository {
     }
 
     /// Enabled jobs that have never been scheduled (e.g. created before the
-    /// scheduler existed). Returns `(id, schedule_time)`.
+    /// scheduler existed). Returns `(id, schedule_freq, schedule_day, schedule_time)`.
     pub async fn list_enabled_without_next_run(
         pool: &PgPool,
-    ) -> AppResult<Vec<(String, String)>> {
-        let rows = sqlx::query_as::<_, (String, String)>(
-            "SELECT id, schedule_time FROM backup_jobs WHERE enabled AND next_run_at IS NULL",
+    ) -> AppResult<Vec<(String, String, Option<i32>, String)>> {
+        let rows = sqlx::query_as::<_, (String, String, Option<i32>, String)>(
+            "SELECT id, schedule_freq, schedule_day, schedule_time FROM backup_jobs WHERE enabled AND next_run_at IS NULL",
         )
         .fetch_all(pool)
         .await

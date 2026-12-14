@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 
 fn default_true() -> bool { true }
 
+fn default_schedule_freq() -> String {
+    "daily".to_string()
+}
+
 // ─── Requests (input) ────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
@@ -211,6 +215,13 @@ pub struct CreateBackupJobRequest {
     pub include_zip: bool,
     #[serde(default = "default_true")]
     pub skip_unchanged: bool,
+    /// `daily`, `weekly` or `monthly`; defaults to daily for older clients.
+    #[serde(default = "default_schedule_freq")]
+    pub schedule_freq: String,
+    /// Weekday 0…6 (Sunday = 0) or day of month 1…31, depending on the
+    /// frequency. Omitted/ignored for daily jobs.
+    #[serde(default)]
+    pub schedule_day: Option<i32>,
     pub schedule_time: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -231,6 +242,13 @@ pub struct UpdateBackupJobRequest {
     pub include_zip: bool,
     #[serde(default = "default_true")]
     pub skip_unchanged: bool,
+    /// `daily`, `weekly` or `monthly`; defaults to daily for older clients.
+    #[serde(default = "default_schedule_freq")]
+    pub schedule_freq: String,
+    /// Weekday 0…6 (Sunday = 0) or day of month 1…31, depending on the
+    /// frequency. Omitted/ignored for daily jobs.
+    #[serde(default)]
+    pub schedule_day: Option<i32>,
     pub schedule_time: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -346,6 +364,8 @@ pub struct BackupJobDto {
     pub include_index: bool,
     pub include_zip: bool,
     pub skip_unchanged: bool,
+    pub schedule_freq: String,
+    pub schedule_day: Option<i32>,
     pub schedule_time: String,
     pub enabled: bool,
     pub running: bool,
@@ -380,6 +400,8 @@ impl From<BackupJob> for BackupJobDto {
             include_index: job.include_index,
             include_zip: job.include_zip,
             skip_unchanged: job.skip_unchanged,
+            schedule_freq: job.schedule_freq,
+            schedule_day: job.schedule_day,
             schedule_time: job.schedule_time,
             enabled: job.enabled,
             running: job.running,

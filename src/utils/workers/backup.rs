@@ -23,7 +23,7 @@ use crate::models::{BackupJob, Bucket, User};
 use crate::storage::layout::{blake3_key, native_key};
 use crate::utils::hashing::blake3::hash_bytes;
 use crate::utils::names::validate_component_name;
-use crate::utils::schedule::next_run_after;
+use crate::utils::schedule::next_run_after_spec;
 use crate::AppState;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
@@ -63,11 +63,11 @@ pub async fn run_backup_scheduler(state: Arc<AppState>, mut shutdown: broadcast:
     // Jobs created before the scheduler existed may lack a next run time.
     match BackupJobRepository::list_enabled_without_next_run(pool).await {
         Ok(jobs) => {
-            for (id, schedule) in jobs {
+            for (id, freq, day, schedule) in jobs {
                 let Ok(id) = uuid::Uuid::parse_str(&id) else {
                     continue;
                 };
-                match next_run_after(&schedule, Utc::now()) {
+                match next_run_after_spec(&freq, day, &schedule, Utc::now()) {
                     Ok(next) => {
                         let _ = BackupJobRepository::set_next_run_at(
                             pool,
@@ -76,7 +76,9 @@ pub async fn run_backup_scheduler(state: Arc<AppState>, mut shutdown: broadcast:
                         )
                         .await;
                     }
-                    Err(e) => warn!("backup job {id} has an invalid schedule '{schedule}': {e}"),
+                    Err(e) => warn!(
+                        "backup job {id} has an invalid schedule '{freq} {day:?} {schedule}': {e}"
+                    ),
                 }
             }
         }
@@ -146,7 +148,7 @@ pub async fn execute_claimed_job(state: &Arc<AppState>, job: BackupJob) {
     let result = run_backup(state, &job).await;
     let finished = Utc::now();
     let next_run_at = if job.enabled {
-        next_run_after(&job.schedule_time, finished)
+        next_run_after_spec(&job.schedule_freq, job.schedule_day, &job.schedule_time, finished)
             .ok()
             .map(|d| d.to_rfc3339())
     } else {

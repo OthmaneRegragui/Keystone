@@ -24,7 +24,12 @@ pub struct BackupJob {
     /// When true, a run whose source fingerprint matches the previous one
     /// leaves the existing artifacts untouched.
     pub skip_unchanged: bool,
-    /// Daily UTC start time in `HH:MM` form.
+    /// `daily`, `weekly` or `monthly`.
+    pub schedule_freq: String,
+    /// Weekday 0…6 (Sunday = 0) for weekly jobs, day of month 1…31 for monthly
+    /// jobs, `None` for daily.
+    pub schedule_day: Option<i32>,
+    /// UTC start time in `HH:MM` form.
     pub schedule_time: String,
     pub enabled: bool,
     pub running: bool,
