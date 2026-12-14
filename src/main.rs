@@ -29,6 +29,7 @@ const DASHBOARD_HTML: &str = include_str!("static/dashboard.html");
 const FILES_HTML: &str = include_str!("static/files.html");
 const ACCOUNT_HTML: &str = include_str!("static/account.html");
 const ADMIN_HTML: &str = include_str!("static/admin.html");
+const MONITOR_HTML: &str = include_str!("static/monitor.html");
 const LOGIN_HTML: &str = include_str!("static/login.html");
 const REGISTER_HTML: &str = include_str!("static/register.html");
 const SETUP_HTML: &str = include_str!("static/setup.html");
@@ -64,6 +65,7 @@ async fn main() {
 
     // Prime the CPU sampler before the first metrics request arrives.
     keystone::api::controllers::health::initialize_system_metrics();
+    keystone::api::controllers::admin::monitor::initialize_monitor_metrics();
 
     // Record whether we are in production: internal error details are redacted
     // from client responses and HSTS is emitted only then.
@@ -419,6 +421,7 @@ async fn ui_handler(
                 "/shared" => HtmlResponse(versioned(SHARED_HTML)).into_response(),
                 "/account" => HtmlResponse(versioned(ACCOUNT_HTML)).into_response(),
                 "/admin" => admin_page(headers, &state, ADMIN_HTML).await,
+                "/monitor" => admin_page(headers, &state, MONITOR_HTML).await,
                 "/docs" => admin_page(headers, &state, DOCS_HTML).await,
                 "/orphans" => admin_page(headers, &state, ORPHANS_HTML).await,
                 "/bots" => HtmlResponse(versioned(BOTS_HTML)).into_response(),

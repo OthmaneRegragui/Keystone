@@ -36,7 +36,7 @@ struct DatabaseStatsRow {
     cache_hit_percent: f64,
 }
 
-async fn database_stats(pool: &sqlx::PgPool) -> AppResult<DatabaseStatsDto> {
+pub(crate) async fn database_stats(pool: &sqlx::PgPool) -> AppResult<DatabaseStatsDto> {
     let row = sqlx::query_as::<_, DatabaseStatsRow>(
         r#"
         SELECT

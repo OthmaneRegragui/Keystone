@@ -1,0 +1,561 @@
+<!DOCTYPE html>
+<html lang="en" class="h-full">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Monitor - Keystone</title>
+    <link rel="icon" type="image/svg+xml" href="/logo.svg">
+    <script defer src="/static/vendor/alpine.min.js"></script>
+    <script src="/static/vendor/tailwind.min.js"></script>
+    <link rel="stylesheet" href="/static/app-theme.css?v=__KEYSTONE_VERSION__">
+</head>
+<body class="h-full bg-gray-50">
+    <script>
+        (function() {
+            // Light/dark theme: saved choice wins, otherwise follow the OS.
+            var savedTheme = null;
+            try { savedTheme = localStorage.getItem('theme'); } catch (e) {}
+            var dark = savedTheme ? savedTheme === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches;
+            if (dark) document.documentElement.classList.add('dark');
+        })();
+        function clearAuth() {
+            try { localStorage.removeItem('token'); } catch (e) {}
+            try { localStorage.removeItem('refresh_token'); } catch (e) {}
+            try { localStorage.removeItem('user'); } catch (e) {}
+        }
+        (function() {
+            var token = null;
+            try { token = localStorage.getItem('token'); } catch (e) {}
+            if (!token) { window.location.href = '/login'; return; }
+            try {
+                var payload = JSON.parse(atob(token.split('.')[1]));
+                var now = Math.floor(Date.now() / 1000);
+                if (payload.exp && payload.exp < now) {
+                    fetch('/auth/refresh', { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' })
+                        .then(function(r) { if (!r.ok) { clearAuth(); window.location.href = '/login'; return null; } return r.json(); })
+                        .then(function(d) { if (d) { try { localStorage.setItem('token', d.access_token); localStorage.setItem('user', JSON.stringify(d.user)); } catch (e) {} } })
+                        .catch(function() { clearAuth(); window.location.href = '/login'; });
+                }
+            } catch(e) { clearAuth(); window.location.href = '/login'; }
+        })();
+        function fmtBytes(b) {
+            var n = Number(b);
+            if (!Number.isFinite(n) || n < 0) return '—';
+            if (n === 0) return '0 B';
+            var u = ['B','KB','MB','GB','TB'];
+            var i = Math.min(Math.floor(Math.log(n) / Math.log(1024)), u.length - 1);
+            return (n / Math.pow(1024, i)).toFixed(i > 0 ? 1 : 0) + ' ' + u[i];
+        }
+        function fmtUptime(seconds) {
+            var s = Math.max(0, Number(seconds) || 0);
+            var d = Math.floor(s / 86400);
+            var h = Math.floor((s % 86400) / 3600);
+            var m = Math.floor((s % 3600) / 60);
+            if (d > 0) return d + 'd ' + h + 'h';
+            if (h > 0) return h + 'h ' + m + 'm';
+            return m + 'm ' + Math.floor(s % 60) + 's';
+        }
+        function sidebar() {
+            var u = null;
+            try { u = JSON.parse(localStorage.getItem('user') || 'null'); } catch (e) { u = null; }
+            return {
+                user: u,
+                userName: u ? u.username : '',
+                userEmail: u ? u.email : '',
+                userInitial: u && u.username ? u.username.charAt(0).toUpperCase() : '?',
+                active: function(p) { return window.location.pathname === p; },
+                themeDark: document.documentElement.classList.contains('dark'),
+                toggleTheme: function() {
+                    this.themeDark = !this.themeDark;
+                    document.documentElement.classList.toggle('dark', this.themeDark);
+                    try { localStorage.setItem('theme', this.themeDark ? 'dark' : 'light'); } catch (e) {}
+                },
+                sidebarOpen: false,
+                toggleSidebar: function() { this.sidebarOpen = !this.sidebarOpen; },
+                closeSidebar: function() { this.sidebarOpen = false; },
+                logout: function() {
+                    try { fetch('/auth/logout', { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' }); } catch (e) {}
+                    clearAuth();
+                    window.location.href = '/login';
+                }
+            };
+        }
+        function monitorPage() {
+            return {
+                isAdmin: false,
+                snapshot: null,
+                loading: false,
+                error: '',
+                paused: false,
+                intervalMs: 3000,
+                timer: null,
+                visibilityHandler: null,
+                updatedAt: null,
+                maxSamples: 60,
+                history: { appCpu: [], appMem: [], sysCpu: [], sysMem: [] },
+                init: function() {
+                    var token = null;
+                    var u = null;
+                    try { token = localStorage.getItem('token'); } catch (e) {}
+                    try { u = JSON.parse(localStorage.getItem('user') || 'null'); } catch (e) { u = null; }
+                    if (!token || !u) { clearAuth(); window.location.href = '/login'; return; }
+                    this.isAdmin = u.role === 'admin';
+                    if (!this.isAdmin) { window.location.href = '/files'; return; }
+                    this.schedule();
+                    this.load();
+                    this.visibilityHandler = () => {
+                        if (!document.hidden) this.load();
+                    };
+                    document.addEventListener('visibilitychange', this.visibilityHandler);
+                },
+                schedule: function() {
+                    var self = this;
+                    this.stop();
+                    if (this.paused) return;
+                    this.timer = window.setInterval(function() { self.load(); }, this.intervalMs);
+                },
+                stop: function() {
+                    if (this.timer !== null) {
+                        window.clearInterval(this.timer);
+                        this.timer = null;
+                    }
+                },
+                restart: function() {
+                    this.schedule();
+                    this.load();
+                },
+                togglePause: function() {
+                    this.paused = !this.paused;
+                    this.schedule();
+                },
+                authFetch: function(url, opts) {
+                    var token = null;
+                    try { token = localStorage.getItem('token'); } catch (e) {}
+                    opts = opts || {};
+                    opts.headers = Object.assign(opts.headers || {}, { 'Authorization': 'Bearer ' + token });
+                    return fetch(url, opts).then(function(res) {
+                        if (res.status === 401) { clearAuth(); window.location.href = '/login'; }
+                        return res;
+                    });
+                },
+                load: function() {
+                    var self = this;
+                    if (document.hidden || this.loading) return;
+                    var controller = new AbortController();
+                    var timeout = window.setTimeout(function() { controller.abort(); }, 8000);
+                    this.loading = true;
+                    this.authFetch('/api/admin/monitor', { cache: 'no-store', signal: controller.signal })
+                        .then(function(res) {
+                            if (!res.ok) throw new Error('monitor request failed (' + res.status + ')');
+                            return res.json();
+                        })
+                        .then(function(data) {
+                            self.snapshot = data;
+                            self.updatedAt = Date.now();
+                            self.error = '';
+                            self.record(data);
+                        })
+                        .catch(function(err) {
+                            if (err && err.name === 'AbortError') {
+                                self.error = 'Request timed out';
+                            } else {
+                                self.error = (err && err.message) || 'Failed to load metrics';
+                            }
+                        })
+                        .finally(function() {
+                            window.clearTimeout(timeout);
+                            self.loading = false;
+                        });
+                },
+                record: function(data) {
+                    if (!data || !data.app || !data.host) return;
+                    this.history.appCpu.push(Number(data.app.cpu_usage_percent) || 0);
+                    this.history.appMem.push(Number(data.app.memory_used_bytes) || 0);
+                    this.history.sysCpu.push(Number(data.host.cpu_usage_percent) || 0);
+                    this.history.sysMem.push(Number(data.host.memory_used_bytes) || 0);
+                    this.history.appCpu = this.history.appCpu.slice(-this.maxSamples);
+                    this.history.appMem = this.history.appMem.slice(-this.maxSamples);
+                    this.history.sysCpu = this.history.sysCpu.slice(-this.maxSamples);
+                    this.history.sysMem = this.history.sysMem.slice(-this.maxSamples);
+                },
+                seriesMax: function(series) {
+                    var max = 0;
+                    series.forEach(function(value) {
+                        var n = Number(value);
+                        if (Number.isFinite(n) && n > max) max = n;
+                    });
+                    return max > 0 ? max * 1.15 : 1;
+                },
+                chartPoints: function(series, max) {
+                    var n = series.length;
+                    if (!n) return '';
+                    var slots = this.maxSamples;
+                    var start = slots - n;
+                    var points = [];
+                    for (var i = 0; i < n; i++) {
+                        var x = ((start + i) / (slots - 1)) * 300;
+                        var value = Math.max(0, Math.min(Number(max) || 1, Number(series[i]) || 0));
+                        var y = 78 - (value / (Number(max) || 1)) * 74;
+                        points.push(x.toFixed(1) + ',' + y.toFixed(1));
+                    }
+                    return points.join(' ');
+                },
+                latest: function(series) {
+                    return series.length ? series[series.length - 1] : null;
+                },
+                fmtPercent: function(value) {
+                    var n = Number(value);
+                    return Number.isFinite(n) ? n.toFixed(1) + '%' : '—';
+                },
+                fmtNumber: function(value) {
+                    var n = Number(value);
+                    return Number.isFinite(n) ? n.toLocaleString() : '—';
+                },
+                pct: function(used, total) {
+                    var u = Number(used);
+                    var t = Number(total);
+                    if (!Number.isFinite(u) || !Number.isFinite(t) || t <= 0) return 0;
+                    return Math.max(0, Math.min(100, (u / t) * 100));
+                },
+                memPercent: function() {
+                    if (!this.snapshot) return 0;
+                    return this.pct(this.snapshot.host.memory_used_bytes, this.snapshot.host.memory_total_bytes);
+                },
+                storagePercent: function() {
+                    if (!this.snapshot || !this.snapshot.storage) return 0;
+                    return this.pct(this.snapshot.storage.used_bytes, this.snapshot.storage.total_bytes);
+                },
+                updatedLabel: function() {
+                    if (!this.updatedAt) return 'waiting for first sample';
+                    var seconds = Math.max(0, Math.round((Date.now() - this.updatedAt) / 1000));
+                    if (seconds < 2) return 'updated just now';
+                    return 'updated ' + seconds + 's ago';
+                },
+                collectedLabel: function() {
+                    if (!this.snapshot || !this.snapshot.collected_at) return '—';
+                    var d = new Date(this.snapshot.collected_at);
+                    return isNaN(d.getTime()) ? '—' : d.toLocaleTimeString();
+                },
+                fmtUptime: fmtUptime,
+                fmtBytes: fmtBytes
+            };
+        }
+    </script>
+    <!--SIDEBAR-->
+
+    <main class="flex-1 overflow-auto flex flex-col" x-data="monitorPage()">
+        <!-- Mobile header -->
+        <div class="lg:hidden flex items-center gap-3 px-4 py-3 bg-white border-b border-gray-200 shrink-0">
+            <button x-on:click="toggleSidebar()" class="p-2 -ml-2 rounded-lg text-gray-600 hover:bg-gray-100 transition" aria-label="Toggle navigation menu">
+                <svg class="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"/></svg>
+            </button>
+            <span class="text-base font-semibold text-gray-900">Monitor</span>
+        </div>
+
+        <!-- Admin gate -->
+        <div x-show="!isAdmin" x-cloak class="h-full flex items-center justify-center p-8">
+            <div class="text-center max-w-md">
+                <img src="/logo.svg" alt="Keystone logo" class="w-16 h-16 mx-auto mb-4 opacity-40">
+                <h2 class="text-xl font-bold text-gray-900 mb-2">Restricted</h2>
+                <p class="text-sm text-gray-500 mb-6">The resource monitor is visible to administrators only.</p>
+                <a href="/files" class="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 text-white text-sm font-medium hover:bg-indigo-700">Back to Files</a>
+            </div>
+        </div>
+
+        <!-- Content -->
+        <div x-show="isAdmin" x-cloak class="p-4 sm:p-8 max-w-7xl w-full mx-auto">
+            <!-- Header -->
+            <div class="flex flex-wrap items-center justify-between gap-3 mb-6">
+                <div class="flex items-center gap-3">
+                    <a href="/admin?page=overview" class="p-2 rounded-lg text-gray-400 hover:text-gray-600 hover:bg-gray-100 transition" title="Back to Admin">
+                        <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7"/></svg>
+                    </a>
+                    <div>
+                        <div class="flex items-center gap-2">
+                            <h2 class="text-2xl font-bold text-gray-900">Resource Monitor</h2>
+                            <span class="text-[11px] font-mono px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200" x-text="snapshot ? 'v' + snapshot.version : 'v__KEYSTONE_VERSION__'"></span>
+                        </div>
+                        <p class="text-sm text-gray-500 mt-0.5">Live CPU, memory, disk and database usage for this Keystone instance.</p>
+                    </div>
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                    <span class="text-xs text-gray-400" x-text="updatedLabel()"></span>
+                    <select x-model.number="intervalMs" x-on:change="restart()" class="rounded-lg border border-gray-300 bg-white px-2.5 py-2 text-sm text-gray-700 focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500">
+                        <option value="2000">2s</option>
+                        <option value="3000">3s</option>
+                        <option value="5000">5s</option>
+                        <option value="10000">10s</option>
+                    </select>
+                    <button x-on:click="togglePause()" class="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-gray-200 bg-white text-sm font-medium text-gray-700 hover:bg-gray-50 transition">
+                        <svg x-show="!paused" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 9v6m4-6v6m7-3a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
+                        <svg x-show="paused" x-cloak class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z"/><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
+                        <span x-text="paused ? 'Resume' : 'Pause'"></span>
+                    </button>
+                    <button x-on:click="load()" :disabled="loading" :class="loading ? 'opacity-50 pointer-events-none' : ''" class="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-gray-200 bg-white text-sm font-medium text-gray-700 hover:bg-gray-50 transition">
+                        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
+                        Refresh
+                    </button>
+                </div>
+            </div>
+
+            <!-- Error -->
+            <div x-show="error" x-cloak class="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-600" x-text="error"></div>
+
+            <!-- Empty state -->
+            <div x-show="!snapshot && !error" class="rounded-xl border border-gray-200 bg-white p-10 text-center">
+                <span class="text-sm text-gray-500" x-text="loading ? 'Collecting a first sample…' : 'No sample yet'"></span>
+            </div>
+
+            <template x-if="snapshot">
+            <div>
+                <!-- Summary cards -->
+                <div class="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+                    <div class="bg-white rounded-xl shadow-sm border border-gray-200 p-5">
+                        <p class="text-sm font-medium text-gray-600">App CPU</p>
+                        <p class="text-3xl font-bold text-indigo-600 mt-1" x-text="snapshot ? fmtPercent(snapshot.app.cpu_usage_percent) : '—'"></p>
+                        <p class="text-xs text-gray-400 mt-1" x-text="snapshot ? 'PID ' + snapshot.app.pid + ' · per-core scale' : ''"></p>
+                    </div>
+                    <div class="bg-white rounded-xl shadow-sm border border-gray-200 p-5">
+                        <p class="text-sm font-medium text-gray-600">App Memory</p>
+                        <p class="text-3xl font-bold text-emerald-600 mt-1" x-text="snapshot ? fmtBytes(snapshot.app.memory_used_bytes) : '—'"></p>
+                        <p class="text-xs text-gray-400 mt-1">Resident set size</p>
+                    </div>
+                    <div class="bg-white rounded-xl shadow-sm border border-gray-200 p-5">
+                        <p class="text-sm font-medium text-gray-600">System CPU</p>
+                        <p class="text-3xl font-bold text-indigo-600 mt-1" x-text="snapshot ? fmtPercent(snapshot.host.cpu_usage_percent) : '—'"></p>
+                        <p class="text-xs text-gray-400 mt-1" x-text="snapshot ? snapshot.host.cpu_cores + ' cores visible to the container' : ''"></p>
+                    </div>
+                    <div class="bg-white rounded-xl shadow-sm border border-gray-200 p-5">
+                        <p class="text-sm font-medium text-gray-600">Storage Used</p>
+                        <p class="text-3xl font-bold text-amber-600 mt-1" x-text="snapshot && snapshot.storage ? fmtBytes(snapshot.storage.used_bytes) : '—'"></p>
+                        <p class="text-xs text-gray-400 mt-1" x-text="snapshot && snapshot.storage ? 'of ' + fmtBytes(snapshot.storage.total_bytes) + ' on ' + snapshot.storage.mount_point : 'storage mount not detected'"></p>
+                    </div>
+                </div>
+
+                <!-- Charts -->
+                <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-6 mb-6">
+                    <div class="bg-white rounded-xl shadow-sm border border-gray-200 p-5">
+                        <div class="flex items-center justify-between">
+                            <h3 class="text-sm font-semibold text-gray-900">Application CPU</h3>
+                            <span class="text-xs text-gray-500" x-text="snapshot ? fmtPercent(snapshot.app.cpu_usage_percent) : '—'"></span>
+                        </div>
+                        <svg viewBox="0 0 300 80" preserveAspectRatio="none" class="w-full h-28 mt-3" aria-hidden="true">
+                            <line x1="0" y1="20" x2="300" y2="20" stroke="#9ca3af" stroke-opacity="0.2" vector-effect="non-scaling-stroke"/>
+                            <line x1="0" y1="40" x2="300" y2="40" stroke="#9ca3af" stroke-opacity="0.2" vector-effect="non-scaling-stroke"/>
+                            <line x1="0" y1="60" x2="300" y2="60" stroke="#9ca3af" stroke-opacity="0.2" vector-effect="non-scaling-stroke"/>
+                            <polyline :points="chartPoints(history.appCpu, 100)" fill="none" stroke="#6366f1" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linejoin="round"/>
+                        </svg>
+                        <p class="text-[11px] text-gray-400">0–100% of one core · last <span x-text="maxSamples * intervalMs / 1000"></span>s</p>
+                    </div>
+                    <div class="bg-white rounded-xl shadow-sm border border-gray-200 p-5">
+                        <div class="flex items-center justify-between">
+                            <h3 class="text-sm font-semibold text-gray-900">Application Memory</h3>
+                            <span class="text-xs text-gray-500" x-text="snapshot ? fmtBytes(snapshot.app.memory_used_bytes) : '—'"></span>
+                        </div>
+                        <svg viewBox="0 0 300 80" preserveAspectRatio="none" class="w-full h-28 mt-3" aria-hidden="true">
+                            <line x1="0" y1="20" x2="300" y2="20" stroke="#9ca3af" stroke-opacity="0.2" vector-effect="non-scaling-stroke"/>
+                            <line x1="0" y1="40" x2="300" y2="40" stroke="#9ca3af" stroke-opacity="0.2" vector-effect="non-scaling-stroke"/>
+                            <line x1="0" y1="60" x2="300" y2="60" stroke="#9ca3af" stroke-opacity="0.2" vector-effect="non-scaling-stroke"/>
+                            <polyline :points="chartPoints(history.appMem, seriesMax(history.appMem))" fill="none" stroke="#10b981" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linejoin="round"/>
+                        </svg>
+                        <p class="text-[11px] text-gray-400">Peak in window: <span x-text="fmtBytes(seriesMax(history.appMem))"></span></p>
+                    </div>
+                    <div class="bg-white rounded-xl shadow-sm border border-gray-200 p-5">
+                        <div class="flex items-center justify-between">
+                            <h3 class="text-sm font-semibold text-gray-900">System CPU</h3>
+                            <span class="text-xs text-gray-500" x-text="snapshot ? fmtPercent(snapshot.host.cpu_usage_percent) : '—'"></span>
+                        </div>
+                        <svg viewBox="0 0 300 80" preserveAspectRatio="none" class="w-full h-28 mt-3" aria-hidden="true">
+                            <line x1="0" y1="20" x2="300" y2="20" stroke="#9ca3af" stroke-opacity="0.2" vector-effect="non-scaling-stroke"/>
+                            <line x1="0" y1="40" x2="300" y2="40" stroke="#9ca3af" stroke-opacity="0.2" vector-effect="non-scaling-stroke"/>
+                            <line x1="0" y1="60" x2="300" y2="60" stroke="#9ca3af" stroke-opacity="0.2" vector-effect="non-scaling-stroke"/>
+                            <polyline :points="chartPoints(history.sysCpu, 100)" fill="none" stroke="#0ea5e9" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linejoin="round"/>
+                        </svg>
+                        <p class="text-[11px] text-gray-400">Host/container CPU across all visible cores</p>
+                    </div>
+                    <div class="bg-white rounded-xl shadow-sm border border-gray-200 p-5">
+                        <div class="flex items-center justify-between">
+                            <h3 class="text-sm font-semibold text-gray-900">System Memory</h3>
+                            <span class="text-xs text-gray-500" x-text="snapshot ? fmtBytes(snapshot.host.memory_used_bytes) + ' / ' + fmtBytes(snapshot.host.memory_total_bytes) : '—'"></span>
+                        </div>
+                        <svg viewBox="0 0 300 80" preserveAspectRatio="none" class="w-full h-28 mt-3" aria-hidden="true">
+                            <line x1="0" y1="20" x2="300" y2="20" stroke="#9ca3af" stroke-opacity="0.2" vector-effect="non-scaling-stroke"/>
+                            <line x1="0" y1="40" x2="300" y2="40" stroke="#9ca3af" stroke-opacity="0.2" vector-effect="non-scaling-stroke"/>
+                            <line x1="0" y1="60" x2="300" y2="60" stroke="#9ca3af" stroke-opacity="0.2" vector-effect="non-scaling-stroke"/>
+                            <polyline :points="chartPoints(history.sysMem, seriesMax(history.sysMem))" fill="none" stroke="#f59e0b" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linejoin="round"/>
+                        </svg>
+                        <p class="text-[11px] text-gray-400">Used memory over the window</p>
+                    </div>
+                </div>
+
+                <!-- Detail cards -->
+                <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-6">
+                    <!-- Process -->
+                    <div class="bg-white rounded-xl shadow-sm border border-gray-200 p-6">
+                        <h3 class="text-lg font-semibold text-gray-900">Keystone Process</h3>
+                        <dl class="mt-4 grid grid-cols-2 gap-x-6 gap-y-4 text-sm">
+                            <div>
+                                <dt class="text-xs text-gray-500">PID</dt>
+                                <dd class="font-medium text-gray-900 mt-0.5" x-text="snapshot.app.pid"></dd>
+                            </div>
+                            <div>
+                                <dt class="text-xs text-gray-500">Uptime</dt>
+                                <dd class="font-medium text-gray-900 mt-0.5" x-text="fmtUptime(snapshot.app.uptime_secs)"></dd>
+                            </div>
+                            <div>
+                                <dt class="text-xs text-gray-500">Threads</dt>
+                                <dd class="font-medium text-gray-900 mt-0.5" x-text="snapshot.app.threads !== null ? fmtNumber(snapshot.app.threads) : '—'"></dd>
+                            </div>
+                            <div>
+                                <dt class="text-xs text-gray-500">Open files</dt>
+                                <dd class="font-medium text-gray-900 mt-0.5" x-text="snapshot.app.open_files !== null ? fmtNumber(snapshot.app.open_files) : '—'"></dd>
+                            </div>
+                            <div>
+                                <dt class="text-xs text-gray-500">Virtual memory</dt>
+                                <dd class="font-medium text-gray-900 mt-0.5" x-text="fmtBytes(snapshot.app.virtual_memory_used_bytes)"></dd>
+                            </div>
+                            <div>
+                                <dt class="text-xs text-gray-500">Resident memory</dt>
+                                <dd class="font-medium text-gray-900 mt-0.5" x-text="fmtBytes(snapshot.app.memory_used_bytes)"></dd>
+                            </div>
+                        </dl>
+                    </div>
+
+                    <!-- Host -->
+                    <div class="bg-white rounded-xl shadow-sm border border-gray-200 p-6">
+                        <h3 class="text-lg font-semibold text-gray-900">Host / Container</h3>
+                        <dl class="mt-4 grid grid-cols-2 gap-x-6 gap-y-4 text-sm">
+                            <div>
+                                <dt class="text-xs text-gray-500">CPU cores</dt>
+                                <dd class="font-medium text-gray-900 mt-0.5" x-text="snapshot.host.cpu_cores"></dd>
+                            </div>
+                            <div>
+                                <dt class="text-xs text-gray-500">Host uptime</dt>
+                                <dd class="font-medium text-gray-900 mt-0.5" x-text="fmtUptime(snapshot.host.uptime_secs)"></dd>
+                            </div>
+                            <div>
+                                <dt class="text-xs text-gray-500">Load average</dt>
+                                <dd class="font-medium text-gray-900 mt-0.5">
+                                    <span x-text="snapshot.host.load_one.toFixed(2)"></span> /
+                                    <span x-text="snapshot.host.load_five.toFixed(2)"></span> /
+                                    <span x-text="snapshot.host.load_fifteen.toFixed(2)"></span>
+                                </dd>
+                            </div>
+                            <div>
+                                <dt class="text-xs text-gray-500">Swap</dt>
+                                <dd class="font-medium text-gray-900 mt-0.5" x-text="fmtBytes(snapshot.host.swap_used_bytes) + ' / ' + fmtBytes(snapshot.host.swap_total_bytes)"></dd>
+                            </div>
+                            <div class="col-span-2">
+                                <dt class="text-xs text-gray-500">System memory</dt>
+                                <dd class="font-medium text-gray-900 mt-0.5" x-text="fmtBytes(snapshot.host.memory_used_bytes) + ' / ' + fmtBytes(snapshot.host.memory_total_bytes) + ' (' + memPercent().toFixed(1) + '%)'"></dd>
+                                <div class="mt-2 h-2 rounded-full bg-gray-100 overflow-hidden">
+                                    <div class="h-full bg-emerald-500 transition-all" :style="'width:' + memPercent() + '%'"></div>
+                                </div>
+                            </div>
+                        </dl>
+                    </div>
+
+                    <!-- Storage -->
+                    <div class="bg-white rounded-xl shadow-sm border border-gray-200 p-6">
+                        <h3 class="text-lg font-semibold text-gray-900">Storage</h3>
+                        <template x-if="snapshot.storage">
+                            <div class="mt-4">
+                                <p class="text-sm font-medium text-gray-900 break-all" x-text="snapshot.storage.path"></p>
+                                <p class="text-xs text-gray-400 mt-1">
+                                    <span x-text="snapshot.storage.filesystem"></span> mounted at
+                                    <span x-text="snapshot.storage.mount_point"></span>
+                                </p>
+                                <div class="mt-4 flex items-center justify-between text-xs text-gray-500">
+                                    <span x-text="fmtBytes(snapshot.storage.used_bytes) + ' used'"></span>
+                                    <span x-text="storagePercent().toFixed(1) + '%'"></span>
+                                </div>
+                                <div class="mt-2 h-2.5 rounded-full bg-gray-100 overflow-hidden">
+                                    <div class="h-full bg-amber-500 transition-all" :style="'width:' + storagePercent() + '%'"></div>
+                                </div>
+                                <div class="mt-4 grid grid-cols-3 gap-3 text-sm">
+                                    <div>
+                                        <p class="text-xs text-gray-500">Total</p>
+                                        <p class="font-medium text-gray-900 mt-0.5" x-text="fmtBytes(snapshot.storage.total_bytes)"></p>
+                                    </div>
+                                    <div>
+                                        <p class="text-xs text-gray-500">Used</p>
+                                        <p class="font-medium text-gray-900 mt-0.5" x-text="fmtBytes(snapshot.storage.used_bytes)"></p>
+                                    </div>
+                                    <div>
+                                        <p class="text-xs text-gray-500">Available</p>
+                                        <p class="font-medium text-gray-900 mt-0.5" x-text="fmtBytes(snapshot.storage.available_bytes)"></p>
+                                    </div>
+                                </div>
+                            </div>
+                        </template>
+                        <template x-if="!snapshot.storage">
+                            <p class="mt-4 text-sm text-gray-400">The storage mount could not be detected.</p>
+                        </template>
+                    </div>
+
+                    <!-- Database -->
+                    <div class="bg-white rounded-xl shadow-sm border border-gray-200 p-6">
+                        <h3 class="text-lg font-semibold text-gray-900">Database</h3>
+                        <template x-if="snapshot.database">
+                            <dl class="mt-4 grid grid-cols-2 gap-x-6 gap-y-4 text-sm">
+                                <div>
+                                    <dt class="text-xs text-gray-500">Database size</dt>
+                                    <dd class="font-medium text-gray-900 mt-0.5" x-text="fmtBytes(snapshot.database.size_bytes)"></dd>
+                                </div>
+                                <div>
+                                    <dt class="text-xs text-gray-500">Cache hit rate</dt>
+                                    <dd class="font-medium text-gray-900 mt-0.5" x-text="snapshot.database.cache_hit_percent.toFixed(1) + '%'"></dd>
+                                </div>
+                                <div>
+                                    <dt class="text-xs text-gray-500">Connections</dt>
+                                    <dd class="font-medium text-gray-900 mt-0.5" x-text="fmtNumber(snapshot.database.active_connections) + ' active / ' + fmtNumber(snapshot.database.total_connections) + ' total'"></dd>
+                                </div>
+                                <div>
+                                    <dt class="text-xs text-gray-500">App pool</dt>
+                                    <dd class="font-medium text-gray-900 mt-0.5" x-text="fmtNumber(snapshot.pool.size) + ' open / ' + fmtNumber(snapshot.pool.idle) + ' idle'"></dd>
+                                </div>
+                            </dl>
+                        </template>
+                        <template x-if="!snapshot.database">
+                            <p class="mt-4 text-sm text-gray-400">PostgreSQL statistics are unavailable (timeout or permission error).</p>
+                        </template>
+                    </div>
+
+                    <!-- Content -->
+                    <div class="bg-white rounded-xl shadow-sm border border-gray-200 p-6 lg:col-span-2">
+                        <h3 class="text-lg font-semibold text-gray-900">Content</h3>
+                        <div class="mt-4 grid grid-cols-2 sm:grid-cols-5 gap-4 text-sm">
+                            <div>
+                                <p class="text-xs text-gray-500">Users</p>
+                                <p class="text-xl font-semibold text-gray-900 mt-0.5" x-text="fmtNumber(snapshot.data.users)"></p>
+                            </div>
+                            <div>
+                                <p class="text-xs text-gray-500">Buckets</p>
+                                <p class="text-xl font-semibold text-gray-900 mt-0.5" x-text="fmtNumber(snapshot.data.buckets)"></p>
+                            </div>
+                            <div>
+                                <p class="text-xs text-gray-500">Groups</p>
+                                <p class="text-xl font-semibold text-gray-900 mt-0.5" x-text="fmtNumber(snapshot.data.groups)"></p>
+                            </div>
+                            <div>
+                                <p class="text-xs text-gray-500">Active files</p>
+                                <p class="text-xl font-semibold text-gray-900 mt-0.5" x-text="fmtNumber(snapshot.data.active_files)"></p>
+                            </div>
+                            <div>
+                                <p class="text-xs text-gray-500">Active bytes</p>
+                                <p class="text-xl font-semibold text-gray-900 mt-0.5" x-text="fmtBytes(snapshot.data.active_bytes)"></p>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <p class="mt-6 text-xs text-gray-400">
+                    Sampled <span x-text="collectedLabel()"></span> · <span x-text="paused ? 'auto-refresh paused' : 'auto-refresh every ' + (intervalMs / 1000) + 's'"></span>.
+                    CPU is measured since the previous sample; the first sample after a restart may read 0%.
+                </p>
+            </div>
+            </template>
+        </div>
+    </main>
+</body>
+</html>
