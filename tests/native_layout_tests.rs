@@ -378,25 +378,36 @@ async fn mirror_jobs_reject_native_buckets() {
 }
 
 #[tokio::test]
-async fn native_delete_then_gc_removes_the_physical_blob() {
+async fn native_permanent_delete_removes_blob_and_empty_dirs() {
     let h = harness().await;
     let bucket = unique("native");
     let root = create_bucket(&h, &bucket, false).await;
-    let blob = root.join(&h.username).join("trash-me.txt");
+    let docs = create_folder(&h, &bucket, "docs", None).await;
+    let docs_str = docs.to_string();
+    let blob = root.join(&h.username).join("docs").join("trash-me.txt");
 
-    let resp = upload(&h, &bucket, "trash-me.txt", None, b"bye", false, None).await;
+    let resp = upload(
+        &h,
+        &bucket,
+        "trash-me.txt",
+        Some(&docs_str),
+        b"bye",
+        false,
+        None,
+    )
+    .await;
     assert_eq!(resp.status(), 200);
-    let (user_file_id, hash) = {
+    let (user_file_id, file_id) = {
         let json = helpers::response_json(resp).await;
         (
             json["file"]["user_file_id"].as_str().unwrap().to_string(),
-            json["file"]["hash"].as_str().unwrap().to_string(),
+            json["file"]["id"].as_str().unwrap().to_string(),
         )
     };
     assert!(blob.is_file());
 
     // Soft delete moves the reference to the trash; the blob stays because the
-    // physical file is still referenced.
+    // physical file is still referenced (so restore keeps working).
     let resp = helpers::delete_auth(
         &h.app,
         &format!("/api/files/{user_file_id}"),
@@ -407,8 +418,9 @@ async fn native_delete_then_gc_removes_the_physical_blob() {
     assert_eq!(resp.status(), 200);
     assert!(blob.is_file());
 
-    // Permanent delete drops the reference and its ref_count, but the blob is
-    // only reclaimed by the admin orphan purge.
+    // Permanent delete drops the last reference. Native buckets mirror the file
+    // manager on disk, so the blob and the now-empty folder chain go with it
+    // immediately instead of waiting for the GC.
     let resp = helpers::delete_auth(
         &h.app,
         &format!("/api/trash/file/{user_file_id}"),
@@ -417,16 +429,33 @@ async fn native_delete_then_gc_removes_the_physical_blob() {
     )
     .await;
     assert_eq!(resp.status(), 200);
-    let ref_count: i32 = sqlx::query_scalar(
-        "SELECT ref_count FROM files WHERE blake3_hash = $1 AND storage_layout = 'native'",
-    )
-    .bind(&hash)
-    .fetch_one(h.state.db.pool())
-    .await
-    .unwrap();
-    assert_eq!(ref_count, 0);
-    assert!(blob.is_file(), "blob must survive until GC");
+    assert!(!blob.exists(), "permanent delete must remove the native blob");
+    assert!(
+        !root.join(&h.username).exists(),
+        "empty native folders must be pruned up to the user root"
+    );
 
+    let objects: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM storage_objects WHERE file_id = $1")
+            .bind(&file_id)
+            .fetch_one(h.state.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(objects, 0, "storage object row must be removed");
+    let file_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM files WHERE id = $1")
+        .bind(&file_id)
+        .fetch_one(h.state.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(file_rows, 0, "physical file row must be removed");
+    let tombstones: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_files WHERE id = $1")
+        .bind(&user_file_id)
+        .fetch_one(h.state.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(tombstones, 0, "tombstone row must be removed");
+
+    // Nothing is left for the admin orphan purge to reclaim.
     let (_, _, admin_email, admin_password) =
         helpers::create_test_user(&h.state.db, UserRole::Admin, "adminpass").await;
     let admin_token = helpers::login_user(&h.app, &admin_email, &admin_password).await;
@@ -439,9 +468,63 @@ async fn native_delete_then_gc_removes_the_physical_blob() {
     .await;
     assert_eq!(resp.status(), 200);
     let json = helpers::response_json(resp).await;
-    assert_eq!(json["deleted"], 1);
+    assert_eq!(json["deleted"], 0);
     assert_eq!(json["failed"], 0);
-    assert!(!blob.exists(), "orphan purge must delete the native blob");
+}
+
+#[tokio::test]
+async fn native_permanent_folder_delete_removes_physical_tree() {
+    let h = harness().await;
+    let bucket = unique("native");
+    let root = create_bucket(&h, &bucket, false).await;
+
+    let docs = create_folder(&h, &bucket, "docs", None).await;
+    let docs_str = docs.to_string();
+    let nested = create_folder(&h, &bucket, "2026", Some(docs)).await;
+    let nested_str = nested.to_string();
+
+    let resp = upload(&h, &bucket, "a.txt", Some(&docs_str), b"one", false, None).await;
+    assert_eq!(resp.status(), 200);
+    let resp = upload(&h, &bucket, "b.txt", Some(&nested_str), b"two", false, None).await;
+    assert_eq!(resp.status(), 200);
+
+    let docs_dir = root.join(&h.username).join("docs");
+    assert!(docs_dir.join("a.txt").is_file());
+    assert!(docs_dir.join("2026").join("b.txt").is_file());
+
+    // Soft-deleting the folder keeps the bytes for a restore.
+    let resp = helpers::delete_auth(
+        &h.app,
+        &format!("/api/folders/{docs}"),
+        &serde_json::json!({}),
+        &h.token,
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    assert!(docs_dir.join("a.txt").is_file());
+
+    // Permanently deleting it removes every blob and the whole directory tree.
+    let resp = helpers::delete_auth(
+        &h.app,
+        &format!("/api/trash/folder/{docs}"),
+        &serde_json::json!({}),
+        &h.token,
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    assert!(!docs_dir.exists(), "native folder tree must be removed");
+    assert!(
+        !root.join(&h.username).exists(),
+        "empty native folders must be pruned up to the user root"
+    );
+
+    let objects: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM storage_objects WHERE backend = $1")
+            .bind(&bucket)
+            .fetch_one(h.state.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(objects, 0);
 }
 
 #[tokio::test]

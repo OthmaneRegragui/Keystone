@@ -136,6 +136,35 @@ impl StorageBackend for LocalFsBackend {
         }
     }
 
+    async fn remove_empty_dirs(&self, dir_key: &str) -> AppResult<()> {
+        if dir_key.is_empty() {
+            return Ok(());
+        }
+        let mut current = self.resolve(dir_key)?;
+        loop {
+            // Only remove directories that are actually empty. A missing or
+            // non-empty directory stops the climb (nothing left to prune).
+            match fs::read_dir(&current).await {
+                Ok(mut entries) => match entries.next_entry().await {
+                    Ok(None) => {}
+                    _ => break,
+                },
+                Err(_) => break,
+            }
+            if fs::remove_dir(&current).await.is_err() {
+                break;
+            }
+            // Never touch the backend root itself.
+            match current.parent() {
+                Some(parent) if parent != self.root && parent.starts_with(&self.root) => {
+                    current = parent.to_path_buf();
+                }
+                _ => break,
+            }
+        }
+        Ok(())
+    }
+
     async fn list(&self, prefix: &str) -> AppResult<Vec<String>> {
         let prefix_path = self.resolve(prefix)?;
         let root = self.root.clone();

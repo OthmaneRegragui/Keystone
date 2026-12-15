@@ -86,3 +86,29 @@ async fn test_local_fs_list() {
 
     assert_eq!(files.len(), 2);
 }
+
+#[tokio::test]
+async fn test_local_fs_remove_empty_dirs_prunes_only_empty_chain() {
+    let temp_dir = helpers::setup_test_storage();
+    let backend = LocalFsBackend::new(temp_dir.path()).expect("Failed to create backend");
+
+    backend.put("alice/docs/2026/report.txt", Bytes::from("a"))
+        .await
+        .unwrap();
+    backend.put("alice/keep.txt", Bytes::from("b"))
+        .await
+        .unwrap();
+
+    // The leaf and its parents are only pruned while they stay empty.
+    backend.delete("alice/docs/2026/report.txt").await.unwrap();
+    backend.remove_empty_dirs("alice/docs/2026").await.unwrap();
+    assert!(!temp_dir.path().join("alice/docs").exists());
+    // `alice` still holds another file, so it survives.
+    assert!(temp_dir.path().join("alice/keep.txt").is_file());
+
+    backend.delete("alice/keep.txt").await.unwrap();
+    backend.remove_empty_dirs("alice").await.unwrap();
+    assert!(!temp_dir.path().join("alice").exists());
+    // The backend root itself is never removed.
+    assert!(temp_dir.path().exists());
+}

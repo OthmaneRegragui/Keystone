@@ -286,6 +286,65 @@ fn is_bucket_native(bucket: &crate::models::Bucket) -> bool {
     !bucket.uses_blake3()
 }
 
+/// Whether `bucket_name` uses the native (path-mirroring) layout.
+async fn is_native_bucket(state: &AppState, bucket_name: &str) -> bool {
+    BucketRepository::find_by_name(state.db.pool(), bucket_name)
+        .await
+        .ok()
+        .flatten()
+        .map(|bucket| is_bucket_native(&bucket))
+        .unwrap_or(false)
+}
+
+/// Fully remove a native blob whose last reference is gone.
+///
+/// Native buckets mirror the file manager on disk, so a permanent delete must
+/// take the file (and any folder the delete leaves empty) with it instead of
+/// waiting for the GC, which never prunes directories. The storage object,
+/// tombstone references and file row are dropped too, so the admin orphan view
+/// does not report a physical file that no longer exists.
+async fn purge_native_file(state: &AppState, file_id: Uuid) {
+    let Ok(objects) = StorageObjectRepository::find_by_file_id(state.db.pool(), file_id).await
+    else {
+        return;
+    };
+
+    // Resolve backend handles up-front so no registry lock is held across I/O.
+    let mut backends = Vec::with_capacity(objects.len());
+    {
+        let storage = state.storage.read().await;
+        for obj in &objects {
+            backends.push(storage.get(&obj.backend));
+        }
+    }
+
+    for (obj, backend) in objects.iter().zip(backends.iter()) {
+        // Safety net: never remove a path another live row still references.
+        let shared = StorageObjectRepository::count_other_files_for_path(
+            state.db.pool(),
+            &obj.storage_path,
+            file_id,
+        )
+        .await
+        .unwrap_or(0);
+        if shared == 0 {
+            if let Some(backend) = backend {
+                let _ = backend.delete(&obj.storage_path).await;
+                let dir = parent_dir(&obj.storage_path);
+                if !dir.is_empty() {
+                    let _ = backend.remove_empty_dirs(dir).await;
+                }
+            }
+        }
+        let _ = StorageObjectRepository::delete(state.db.pool(), obj.id).await;
+    }
+
+    // A zero reference count means every remaining link is a tombstone, so the
+    // rows go as well: nothing is left to attribute the deleted blob to.
+    let _ = UserFileRepository::delete_by_file(state.db.pool(), file_id).await;
+    let _ = FileRepository::delete(state.db.pool(), file_id).await;
+}
+
 /// Write `data` at the native key for `file_name` and create its own file row
 /// and storage object. Fails if the path is already taken.
 async fn store_native_file(
@@ -3203,10 +3262,25 @@ pub async fn permanent_delete_trash_file(
         .await?
         .ok_or_else(|| AppError::NotFound("file not found in trash".into()))?;
 
+    // Native buckets keep their disk tree in lockstep with the file manager, so
+    // their blobs are purged immediately below instead of lingering for the GC.
+    let native = match user_file.bucket_name.as_deref() {
+        Some(name) => is_native_bucket(&state, name).await,
+        None => false,
+    };
+
     // Keep a tombstone row (purged_at) so the physical file stays
-    // attributable in the admin orphans view; the entry leaves the trash.
+    // attributable in the admin orphans view (BLAKE3 buckets).
     UserFileRepository::mark_purged(state.db.pool(), user_file.id).await?;
     FileRepository::update_ref_count(state.db.pool(), user_file.file_id, -1).await?;
+
+    if native {
+        if let Ok(Some(file)) = FileRepository::find_by_id(state.db.pool(), user_file.file_id).await {
+            if file.ref_count <= 0 {
+                purge_native_file(&state, file.id).await;
+            }
+        }
+    }
 
     Ok(Json(MessageResponse {
         message: format!("file '{}' permanently deleted", user_file.original_name),
@@ -3248,6 +3322,21 @@ pub async fn permanent_delete_trash_folder(
 
     let folder_id_strs: Vec<String> = all_folder_ids.iter().map(|(id,)| id.clone()).collect();
 
+    // Native buckets mirror the file manager on disk, so remember the folder's
+    // physical directory before its rows are removed and the blobs are purged.
+    let native = is_native_bucket(&state, &folder.bucket_name).await;
+    let native_dir = if native {
+        let chain: Vec<String> = FolderRepository::get_path(state.db.pool(), folder.id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        crate::storage::layout::native_folder_prefix(&auth_user.username, &chain).ok()
+    } else {
+        None
+    };
+
     // Tombstone all trashed files in the folder tree and decrement ref_counts
     let purged_files = UserFileRepository::mark_purged_in_folders(
         state.db.pool(),
@@ -3259,6 +3348,13 @@ pub async fn permanent_delete_trash_folder(
     for file_id_str in &purged_files {
         if let Ok(file_id) = Uuid::parse_str(file_id_str) {
             let _ = FileRepository::update_ref_count(state.db.pool(), file_id, -1).await;
+            if native {
+                if let Ok(Some(file)) = FileRepository::find_by_id(state.db.pool(), file_id).await {
+                    if file.ref_count <= 0 {
+                        purge_native_file(&state, file.id).await;
+                    }
+                }
+            }
         }
     }
 
@@ -3280,6 +3376,19 @@ pub async fn permanent_delete_trash_folder(
             del_query = del_query.bind(fid);
         }
         let _ = del_query.execute(state.db.pool()).await;
+    }
+
+    // Remove the folder's physical directory as well: it may never have held a
+    // file, or its last file was just purged above. Empty parents are pruned up
+    // to the user's native root.
+    if let Some(dir) = native_dir.as_deref() {
+        let backend = {
+            let storage = state.storage.read().await;
+            storage.get(&folder.bucket_name)
+        };
+        if let Some(backend) = backend {
+            let _ = backend.remove_empty_dirs(dir).await;
+        }
     }
 
     Ok(Json(MessageResponse {

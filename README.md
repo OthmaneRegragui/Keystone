@@ -141,7 +141,7 @@ $STORAGE_LOCAL_PATHS/<storage-path-slug>/<bucket-name>/<blake3-shards>
 Every bucket is created with one of two physical layouts:
 
 - **Deduplicated (BLAKE3)** — the default. Files land under `<bucket-root>/xx/yy/<blake3-hash>`; identical content is stored once and shared between uploads.
-- **Native tree** — uncheck *Deduplicated (BLAKE3) storage* when creating the bucket in **Administration → Buckets**. Files are written under `<bucket-root>/<username>/<folder path>/<file name>`, mirroring the file manager exactly. Uploads are never deduplicated, renames/moves move the blob on disk, and mirror jobs / imports are not available for these buckets. The layout is fixed at creation.
+- **Native tree** — uncheck *Deduplicated (BLAKE3) storage* when creating the bucket in **Administration → Buckets**. Files are written under `<bucket-root>/<username>/<folder path>/<file name>`, mirroring the file manager exactly. Uploads are never deduplicated, renames/moves move the blob on disk, and permanently deleting a file or folder from the trash removes its blob and the directories it empties from disk immediately. Mirror jobs / imports are not available for these buckets. The layout is fixed at creation.
 
 #### Where files live on your PC (`DATA_HOST_PATH`)
 
@@ -512,14 +512,14 @@ Children (subfolders and files) are moved to the parent (or bucket root). **Resp
 
 ### Trash
 
-Deleting a file or folder soft-deletes it (the bytes stay on disk and the physical blob keeps its `ref_count` until it is purged). Trash preserves the folder hierarchy so an entire deleted tree can be restored at once.
+Deleting a file or folder soft-deletes it (the bytes stay on disk and the physical blob keeps its `ref_count` until it is purged). Trash preserves the folder hierarchy so an entire deleted tree can be restored at once. Permanently deleting an item in a native-tree bucket also removes its blob and any now-empty directories from the bucket path immediately, so the on-disk tree keeps mirroring the file manager.
 
 | Method | Path | Purpose |
 |--------|------|---------|
 | GET | `/api/trash` | List the caller's trashed folders and files: `{ "folders": [TrashFolderDto], "files": [TrashFileDto] }` |
 | POST | `/api/trash/file/:id/restore` | Restore a trashed file. Optional body: `{ "folder_id": "uuid \| null" }` (null = original location) |
 | POST | `/api/trash/folder/:id/restore` | Restore a trashed folder and its whole subtree (files restore to their recorded location) |
-| DELETE | `/api/trash/file/:id` | Permanently delete a trashed file (releases storage quota; physical blob purged when `ref_count` reaches 0) |
+| DELETE | `/api/trash/file/:id` | Permanently delete a trashed file (releases storage quota; physical blob purged when `ref_count` reaches 0, immediately for native-tree buckets) |
 | DELETE | `/api/trash/folder/:id` | Permanently delete a trashed folder and everything in its subtree |
 
 **Errors:** `404` item not in trash, `403` no permission.

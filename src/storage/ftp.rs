@@ -296,6 +296,14 @@ impl FtpConn {
         }
     }
 
+    /// Best-effort RMD; a non-empty or missing directory simply stops the prune.
+    async fn rmdir(&mut self, remote: &str) -> bool {
+        match self {
+            FtpConn::Plain(s) => s.rmdir(remote).await.is_ok(),
+            FtpConn::Secure(s) => s.rmdir(remote).await.is_ok(),
+        }
+    }
+
     /// Best-effort QUIT; failures are ignored because the operation already
     /// completed (or already failed) by the time we get here.
     async fn quit(&mut self) {
@@ -659,6 +667,44 @@ impl StorageBackend for FtpBackend {
         let found = conn.exists(&remote).await;
         conn.quit().await;
         found
+    }
+
+    async fn remove_empty_dirs(&self, dir_key: &str) -> AppResult<()> {
+        // Prune the local staging copy first; the remote mirror is best-effort
+        // because servers differ in what their RMD implementation allows.
+        self.local.remove_empty_dirs(dir_key).await?;
+
+        let mut current = dir_key.trim_matches('/').to_string();
+        if current.is_empty() {
+            return Ok(());
+        }
+
+        // Collect the directory chain (leaf → top) before opening a connection,
+        // stopping below the configured base path.
+        let mut dirs = Vec::new();
+        loop {
+            let remote = self.remote_dir_path(&current)?;
+            if remote.is_empty() || remote == self.remote_root {
+                break;
+            }
+            dirs.push(remote);
+            match current.rfind('/') {
+                Some(idx) => current.truncate(idx),
+                None => break,
+            }
+        }
+        if dirs.is_empty() {
+            return Ok(());
+        }
+
+        let mut conn = self.open().await?;
+        for remote in dirs {
+            if !conn.rmdir(&remote).await {
+                break;
+            }
+        }
+        conn.quit().await;
+        Ok(())
     }
 
     /// Best-effort listing of staged local keys under `prefix`.

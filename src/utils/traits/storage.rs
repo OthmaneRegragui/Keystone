@@ -48,6 +48,17 @@ pub trait StorageBackend: Send + Sync {
     /// The scheme prefix used by this backend (e.g. `"local"`).
     fn scheme(&self) -> &str;
 
+    /// Remove the directory `dir_key` and every ancestor that is now empty,
+    /// stopping at the backend root.
+    ///
+    /// Backends without a real directory hierarchy (object stores) keep the
+    /// default no-op. Callers use this after deleting a blob so path-mirroring
+    /// layouts do not leave empty folders behind.
+    async fn remove_empty_dirs(&self, dir_key: &str) -> AppResult<()> {
+        let _ = dir_key;
+        Ok(())
+    }
+
     /// List the *remote* copy of several backend-relative directories at once.
     ///
     /// Backends that keep a separate remote copy (FTP/FTPS) answer with one
