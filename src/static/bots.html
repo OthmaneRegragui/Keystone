@@ -91,6 +91,8 @@
                 sortBy: 'name',
                 sortAsc: true,
                 showCreate: false,
+                showApiDocs: false,
+                origin: window.location.origin,
                 showEditId: null,
                 busy: false,
                 formError: '',
@@ -418,7 +420,7 @@
     </script>
     <!--SIDEBAR-->
 
-        <main class="flex-1 overflow-auto flex flex-col" x-data="botsPage()">
+        <main class="flex-1 overflow-auto flex flex-col" x-data="botsPage()" x-on:keydown.escape.window="showApiDocs = false">
             <!-- Mobile header -->
             <div class="lg:hidden flex items-center gap-3 px-4 py-3 bg-white border-b border-gray-200 shrink-0">
                 <button x-on:click="toggleSidebar()" class="p-2 -ml-2 rounded-lg text-gray-600 hover:bg-gray-100 transition" aria-label="Toggle navigation menu">
@@ -451,6 +453,11 @@
                         </div>
                     </div>
                     <div class="flex items-center gap-2">
+                        <button x-on:click="showApiDocs = true"
+                            class="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-gray-200 bg-white text-sm font-medium text-gray-700 hover:bg-gray-50 transition">
+                            <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253"/></svg>
+                            API Docs
+                        </button>
                         <button x-on:click="openCreate()"
                             class="inline-flex items-center gap-2 px-3 py-2 rounded-lg bg-indigo-600 text-white text-sm font-medium hover:bg-indigo-700 transition">
                             <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"/></svg>
@@ -777,6 +784,130 @@
                         <button x-on:click="submitEdit()" :disabled="busy"
                             :class="busy ? 'opacity-50 pointer-events-none' : 'hover:bg-indigo-700'"
                             class="px-4 py-2 rounded-lg bg-indigo-600 text-white text-sm font-medium transition">Save Changes</button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- API DOCS MODAL -->
+            <div x-show="showApiDocs" x-cloak x-transition:enter="transition ease-out duration-150"
+                x-transition:enter-start="opacity-0" x-transition:enter-end="opacity-100"
+                class="fixed inset-0 z-50 flex items-center justify-center p-4" style="display:none;">
+                <div class="fixed inset-0 bg-black/40" x-on:click="showApiDocs = false"></div>
+                <div class="relative bg-white rounded-xl shadow-xl border border-gray-200 w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden">
+                    <div class="flex items-center justify-between gap-3 px-6 py-4 border-b border-gray-200 shrink-0">
+                        <div>
+                            <h3 class="text-lg font-semibold text-gray-900">Bot API Guide</h3>
+                            <p class="text-sm text-gray-500 mt-0.5">How to authenticate and call the bot API endpoints.</p>
+                        </div>
+                        <button x-on:click="showApiDocs = false" class="p-1.5 rounded-lg text-gray-400 hover:text-gray-600 hover:bg-gray-100 transition" title="Close">
+                            <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
+                        </button>
+                    </div>
+                    <div class="overflow-y-auto px-6 py-5 space-y-6 text-sm text-gray-600 leading-relaxed">
+                        <div>
+                            <h4 class="text-sm font-semibold text-gray-900 mb-2">Authentication</h4>
+                            <p>Send the bot's API key as a bearer token. Bot endpoints live under <code class="bg-indigo-50 text-indigo-700 rounded px-1 py-0.5 text-xs font-mono">/api/bot/*</code> and accept only bot keys — regular user tokens and ordinary API keys are rejected.</p>
+<pre class="mt-3 bg-gray-900 text-gray-100 rounded-lg p-4 overflow-x-auto text-xs leading-relaxed"><code>export KEYSTONE_URL="<span x-text="origin"></span>"
+export BOT_KEY="ks_..."
+
+# Verify the key and list accessible buckets
+curl -s "$KEYSTONE_URL/api/bot/buckets" \
+  -H "Authorization: Bearer $BOT_KEY"</code></pre>
+                        </div>
+
+                        <div>
+                            <h4 class="text-sm font-semibold text-gray-900 mb-2">Quick examples</h4>
+                            <p class="mb-2">List files in a bucket / folder:</p>
+<pre class="bg-gray-900 text-gray-100 rounded-lg p-4 overflow-x-auto text-xs leading-relaxed"><code>curl -s "$KEYSTONE_URL/api/bot/files?bucket=data&amp;page=1" \
+  -H "Authorization: Bearer $BOT_KEY"</code></pre>
+                            <p class="mt-3 mb-2">Upload a file (multipart; <code class="bg-indigo-50 text-indigo-700 rounded px-1 py-0.5 text-xs font-mono">on_conflict</code> can be <code class="bg-indigo-50 text-indigo-700 rounded px-1 py-0.5 text-xs font-mono">rename</code>, <code class="bg-indigo-50 text-indigo-700 rounded px-1 py-0.5 text-xs font-mono">reject</code>, or <code class="bg-indigo-50 text-indigo-700 rounded px-1 py-0.5 text-xs font-mono">overwrite</code>):</p>
+<pre class="bg-gray-900 text-gray-100 rounded-lg p-4 overflow-x-auto text-xs leading-relaxed"><code>curl -s -X POST "$KEYSTONE_URL/api/bot/files" \
+  -H "Authorization: Bearer $BOT_KEY" \
+  -F "file=@./report.pdf" \
+  -F "bucket=data" \
+  -F "folder_id=" \
+  -F "on_conflict=rename"</code></pre>
+                            <p class="mt-3 mb-2">Download a file by its user-file ID:</p>
+<pre class="bg-gray-900 text-gray-100 rounded-lg p-4 overflow-x-auto text-xs leading-relaxed"><code>curl -L "$KEYSTONE_URL/api/bot/files/$FILE_ID/download" \
+  -H "Authorization: Bearer $BOT_KEY" \
+  -o report.pdf</code></pre>
+                            <p class="mt-3 mb-2">Create a folder in a bucket:</p>
+<pre class="bg-gray-900 text-gray-100 rounded-lg p-4 overflow-x-auto text-xs leading-relaxed"><code>curl -s -X POST "$KEYSTONE_URL/api/bot/folders" \
+  -H "Authorization: Bearer $BOT_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"reports","bucket_name":"data","parent_id":null}'</code></pre>
+                        </div>
+
+                        <div>
+                            <h4 class="text-sm font-semibold text-gray-900 mb-2">Large files: resumable chunked uploads</h4>
+                            <p class="mb-2">For files above reverse-proxy request limits, create a session, upload chunks as raw bodies in separate requests, then complete it. The same flow exists under <code class="bg-indigo-50 text-indigo-700 rounded px-1 py-0.5 text-xs font-mono">/api/bot/files/uploads*</code>.</p>
+<pre class="bg-gray-900 text-gray-100 rounded-lg p-4 overflow-x-auto text-xs leading-relaxed"><code># 1. Create a session
+curl -s -X POST "$KEYSTONE_URL/api/bot/files/uploads" \
+  -H "Authorization: Bearer $BOT_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"big.iso","size":52428800,"bucket":"data","on_conflict":"rename"}'
+
+# 2. Upload each chunk (index 0..total_chunks-1)
+curl -s -X PUT "$KEYSTONE_URL/api/bot/files/uploads/$SESSION_ID/chunks/0" \
+  -H "Authorization: Bearer $BOT_KEY" \
+  --data-binary @chunk-0.bin
+
+# 3. Resume/check status
+curl -s "$KEYSTONE_URL/api/bot/files/uploads/$SESSION_ID" \
+  -H "Authorization: Bearer $BOT_KEY"
+
+# 4. Assemble and finalize
+curl -s -X POST "$KEYSTONE_URL/api/bot/files/uploads/$SESSION_ID/complete" \
+  -H "Authorization: Bearer $BOT_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{}'</code></pre>
+                        </div>
+
+                        <div>
+                            <h4 class="text-sm font-semibold text-gray-900 mb-2">Endpoints</h4>
+                            <div class="overflow-x-auto border border-gray-200 rounded-lg">
+                                <table class="min-w-full text-left text-xs">
+                                    <thead>
+                                        <tr class="bg-gray-100 text-gray-500 uppercase tracking-wide">
+                                            <th class="px-3 py-2 font-medium">Method</th>
+                                            <th class="px-3 py-2 font-medium">Path</th>
+                                            <th class="px-3 py-2 font-medium">Purpose</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody class="divide-y divide-gray-100">
+                                        <tr><td class="px-3 py-2 font-mono text-sky-600">GET</td><td class="px-3 py-2 font-mono">/api/bot/buckets</td><td class="px-3 py-2">Buckets the bot can access (honors path rules)</td></tr>
+                                        <tr><td class="px-3 py-2 font-mono text-emerald-600">POST</td><td class="px-3 py-2 font-mono">/api/bot/files</td><td class="px-3 py-2">Upload file (multipart)</td></tr>
+                                        <tr><td class="px-3 py-2 font-mono text-sky-600">GET</td><td class="px-3 py-2 font-mono">/api/bot/files?bucket=&amp;folder_id=&amp;page=</td><td class="px-3 py-2">List files (paginated)</td></tr>
+                                        <tr><td class="px-3 py-2 font-mono text-emerald-600">POST</td><td class="px-3 py-2 font-mono">/api/bot/files/uploads</td><td class="px-3 py-2">Create resumable upload session</td></tr>
+                                        <tr><td class="px-3 py-2 font-mono text-amber-600">PUT</td><td class="px-3 py-2 font-mono">/api/bot/files/uploads/:id/chunks/:index</td><td class="px-3 py-2">Upload one raw chunk</td></tr>
+                                        <tr><td class="px-3 py-2 font-mono text-sky-600">GET</td><td class="px-3 py-2 font-mono">/api/bot/files/uploads/:id</td><td class="px-3 py-2">Session status / received chunks</td></tr>
+                                        <tr><td class="px-3 py-2 font-mono text-emerald-600">POST</td><td class="px-3 py-2 font-mono">/api/bot/files/uploads/:id/complete</td><td class="px-3 py-2">Assemble and finalize upload</td></tr>
+                                        <tr><td class="px-3 py-2 font-mono text-rose-600">DELETE</td><td class="px-3 py-2 font-mono">/api/bot/files/uploads/:id</td><td class="px-3 py-2">Cancel session and delete staged chunks</td></tr>
+                                        <tr><td class="px-3 py-2 font-mono text-sky-600">GET</td><td class="px-3 py-2 font-mono">/api/bot/files/:id</td><td class="px-3 py-2">File metadata</td></tr>
+                                        <tr><td class="px-3 py-2 font-mono text-sky-600">GET</td><td class="px-3 py-2 font-mono">/api/bot/files/:id/download</td><td class="px-3 py-2">Download bytes</td></tr>
+                                        <tr><td class="px-3 py-2 font-mono text-sky-600">GET</td><td class="px-3 py-2 font-mono">/api/bot/files/:id/raw</td><td class="px-3 py-2">Raw bytes inline</td></tr>
+                                        <tr><td class="px-3 py-2 font-mono text-emerald-600">POST</td><td class="px-3 py-2 font-mono">/api/bot/files/:id/rename</td><td class="px-3 py-2">Rename file</td></tr>
+                                        <tr><td class="px-3 py-2 font-mono text-emerald-600">POST</td><td class="px-3 py-2 font-mono">/api/bot/files/:id/move</td><td class="px-3 py-2">Move file between folders</td></tr>
+                                        <tr><td class="px-3 py-2 font-mono text-emerald-600">POST</td><td class="px-3 py-2 font-mono">/api/bot/files/:id/copy</td><td class="px-3 py-2">Copy file (deduplicated)</td></tr>
+                                        <tr><td class="px-3 py-2 font-mono text-rose-600">DELETE</td><td class="px-3 py-2 font-mono">/api/bot/files/:id</td><td class="px-3 py-2">Delete file</td></tr>
+                                        <tr><td class="px-3 py-2 font-mono text-sky-600">GET</td><td class="px-3 py-2 font-mono">/api/bot/folders?bucket=&amp;parent_id=</td><td class="px-3 py-2">List folder contents</td></tr>
+                                        <tr><td class="px-3 py-2 font-mono text-emerald-600">POST</td><td class="px-3 py-2 font-mono">/api/bot/folders</td><td class="px-3 py-2">Create folder</td></tr>
+                                        <tr><td class="px-3 py-2 font-mono text-emerald-600">POST</td><td class="px-3 py-2 font-mono">/api/bot/folders/:id/rename</td><td class="px-3 py-2">Rename folder</td></tr>
+                                        <tr><td class="px-3 py-2 font-mono text-emerald-600">POST</td><td class="px-3 py-2 font-mono">/api/bot/folders/:id/move</td><td class="px-3 py-2">Move folder</td></tr>
+                                        <tr><td class="px-3 py-2 font-mono text-rose-600">DELETE</td><td class="px-3 py-2 font-mono">/api/bot/folders/:id</td><td class="px-3 py-2">Delete folder</td></tr>
+                                        <tr><td class="px-3 py-2 font-mono text-sky-600">GET</td><td class="px-3 py-2 font-mono">/api/bot/folders/resolve?bucket_id=&amp;path=</td><td class="px-3 py-2">Resolve a path to a folder ID</td></tr>
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+
+                        <div>
+                            <h4 class="text-sm font-semibold text-gray-900 mb-2">Permissions &amp; path rules</h4>
+                            <p>Each bot is scoped by its capability flags (upload, download, copy, edit, delete, list) and its path rules. Operations outside its limits return <code class="bg-indigo-50 text-indigo-700 rounded px-1 py-0.5 text-xs font-mono">403 Forbidden</code>. A bucket with no rules is fully accessible; <code class="bg-indigo-50 text-indigo-700 rounded px-1 py-0.5 text-xs font-mono">block</code> always overrides <code class="bg-indigo-50 text-indigo-700 rounded px-1 py-0.5 text-xs font-mono">allow</code>, and a bucket with any rule is fail-closed. Errors use RFC 7807 Problem Details with a <code class="bg-indigo-50 text-indigo-700 rounded px-1 py-0.5 text-xs font-mono">detail</code> message.</p>
+                        </div>
+                    </div>
+                    <div class="px-6 py-3 border-t border-gray-200 flex justify-end shrink-0">
+                        <button x-on:click="showApiDocs = false" class="px-4 py-2 rounded-lg bg-indigo-600 text-white text-sm font-medium hover:bg-indigo-700 transition">Close</button>
                     </div>
                 </div>
             </div>

@@ -1009,3 +1009,24 @@ fn test_files_page_download_progress_panel() {
         "download progress should display transferred bytes"
     );
 }
+
+#[test]
+fn test_bots_page_api_docs_modal() {
+    let html = versioned(BOTS_HTML);
+    assert!(
+        html.contains("showApiDocs = true") && html.contains("API Docs"),
+        "bots page should have a button that opens the API docs modal"
+    );
+    assert!(
+        html.contains("Bot API Guide") && html.contains("showApiDocs"),
+        "bots page should render the API docs modal"
+    );
+    assert!(
+        html.contains("Authorization: Bearer $BOT_KEY") && html.contains("/api/bot/buckets"),
+        "API docs modal should include authentication and endpoint examples"
+    );
+    assert!(
+        html.contains("/api/bot/files/uploads"),
+        "API docs modal should document resumable chunked uploads"
+    );
+}
