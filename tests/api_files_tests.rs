@@ -733,6 +733,80 @@ async fn test_download_file_success() {
 }
 
 #[tokio::test]
+async fn test_download_file_supports_byte_ranges() {
+    let (app, state) = build_app().await;
+    let (user_id, _username, email, password) =
+        helpers::create_test_user(&state.db, UserRole::User, "pass123").await;
+
+    setup_bucket_access(&state, user_id, "default").await;
+    let token = helpers::login_user(&app, &email, &password).await;
+
+    let file_content = b"0123456789abcdef";
+    let (content_type, body) = build_multipart(file_content, "range.txt", Some("default"));
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/files")
+        .header("content-type", &content_type)
+        .header("authorization", format!("Bearer {}", token))
+        .body(body)
+        .unwrap();
+    let resp = tower::ServiceExt::oneshot(app.clone(), request)
+        .await
+        .expect("Failed to send request");
+    assert_eq!(resp.status(), 200);
+    let json = helpers::response_json(resp).await;
+    let user_file_id = json["file"]["user_file_id"].as_str().unwrap().to_string();
+
+    // Middle range.
+    let request = axum::http::Request::builder()
+        .method("GET")
+        .uri(format!("/api/files/{}/download", user_file_id))
+        .header("authorization", format!("Bearer {}", token))
+        .header("range", "bytes=4-9")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp = tower::ServiceExt::oneshot(app.clone(), request)
+        .await
+        .expect("Failed to send request");
+    assert_eq!(resp.status(), 206);
+    assert_eq!(resp.headers().get("accept-ranges").unwrap(), "bytes");
+    assert_eq!(resp.headers().get("content-range").unwrap(), "bytes 4-9/16");
+    assert_eq!(resp.headers().get("content-length").unwrap(), "6");
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body.as_ref(), b"456789");
+
+    // Suffix range.
+    let request = axum::http::Request::builder()
+        .method("GET")
+        .uri(format!("/api/files/{}/download", user_file_id))
+        .header("authorization", format!("Bearer {}", token))
+        .header("range", "bytes=-4")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp = tower::ServiceExt::oneshot(app.clone(), request)
+        .await
+        .expect("Failed to send request");
+    assert_eq!(resp.status(), 206);
+    assert_eq!(resp.headers().get("content-range").unwrap(), "bytes 12-15/16");
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body.as_ref(), b"cdef");
+
+    // Out-of-bounds range is rejected with 416 and the total size.
+    let request = axum::http::Request::builder()
+        .method("GET")
+        .uri(format!("/api/files/{}/download", user_file_id))
+        .header("authorization", format!("Bearer {}", token))
+        .header("range", "bytes=99-")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp = tower::ServiceExt::oneshot(app.clone(), request)
+        .await
+        .expect("Failed to send request");
+    assert_eq!(resp.status(), 416);
+    assert_eq!(resp.headers().get("content-range").unwrap(), "bytes */16");
+}
+
+#[tokio::test]
 async fn test_raw_file_serves_inline() {
     let (app, state) = build_app().await;
     let (user_id, _username, email, password) =

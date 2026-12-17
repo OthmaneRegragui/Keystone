@@ -321,6 +321,7 @@ pub async fn download_shared_file(
     State(state): State<Arc<AppState>>,
     auth_user: AuthUser,
     Path(user_file_id): Path<Uuid>,
+    req_headers: HeaderMap,
 ) -> AppResult<Response> {
     auth_user.require_scope("files:read")?;
     auth_user.require_bot_capability(BotCapability::Download)?;
@@ -394,9 +395,37 @@ pub async fn download_shared_file(
             .ok_or_else(|| AppError::Internal("storage backend not found".into()))?
     };
 
-    let data = backend.get(&storage_obj.storage_path).await
-        .map_err(|e| AppError::Storage(e.to_string()))?
-        .ok_or_else(|| AppError::NotFound("file data not found in storage".into()))?;
+    let total_size = file.size.max(0) as u64;
+    let (status, content_range, data) =
+        match crate::api::controllers::files::parse_download_range(&req_headers, total_size) {
+            crate::api::controllers::files::DownloadRange::Unsatisfiable => {
+                return Ok(crate::api::controllers::files::range_not_satisfiable(total_size));
+            }
+            crate::api::controllers::files::DownloadRange::Partial(start, end) => {
+                let data = backend
+                    .get_range(&storage_obj.storage_path, start, end + 1)
+                    .await
+                    .map_err(|e| AppError::Storage(e.to_string()))?
+                    .ok_or_else(|| AppError::NotFound("file data not found in storage".into()))?;
+                if data.is_empty() {
+                    return Ok(crate::api::controllers::files::range_not_satisfiable(total_size));
+                }
+                let actual_end = start + data.len() as u64 - 1;
+                (
+                    StatusCode::PARTIAL_CONTENT,
+                    Some(format!("bytes {start}-{actual_end}/{total_size}")),
+                    data,
+                )
+            }
+            crate::api::controllers::files::DownloadRange::Full => {
+                let data = backend
+                    .get(&storage_obj.storage_path)
+                    .await
+                    .map_err(|e| AppError::Storage(e.to_string()))?
+                    .ok_or_else(|| AppError::NotFound("file data not found in storage".into()))?;
+                (StatusCode::OK, None, data)
+            }
+        };
 
     let content_type = user_file.mime_type.unwrap_or_else(|| "application/octet-stream".to_string());
 
@@ -418,9 +447,17 @@ pub async fn download_shared_file(
             .map_err(|_| AppError::Internal("invalid content-disposition header".into()))?,
     );
     headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    headers.insert("accept-ranges", HeaderValue::from_static("bytes"));
     headers.insert("content-length", data.len().into());
+    if let Some(cr) = content_range {
+        headers.insert(
+            "content-range",
+            cr.parse()
+                .map_err(|_| AppError::Internal("invalid content-range header".into()))?,
+        );
+    }
 
-    Ok((StatusCode::OK, headers, data).into_response())
+    Ok((status, headers, data).into_response())
 }
 
 /// Browse contents of a shared folder.

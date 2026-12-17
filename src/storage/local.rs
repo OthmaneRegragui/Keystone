@@ -5,6 +5,7 @@ use bytes::Bytes;
 use crate::error::{AppError, AppResult};
 use crate::utils::traits::StorageBackend;
 use tokio::fs;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 pub struct LocalFsBackend {
     root: PathBuf,
@@ -130,6 +131,38 @@ impl StorageBackend for LocalFsBackend {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(AppError::Storage(e.to_string())),
         }
+    }
+
+    async fn get_range(
+        &self,
+        key: &str,
+        start: u64,
+        end: u64,
+    ) -> AppResult<Option<Bytes>> {
+        let path = self.resolve(key)?;
+        let mut file = match fs::File::open(&path).await {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(AppError::Storage(e.to_string())),
+        };
+        let len = file
+            .metadata()
+            .await
+            .map_err(|e| AppError::Storage(e.to_string()))?
+            .len();
+        let start = start.min(len);
+        let end = end.min(len).max(start);
+        if end == start {
+            return Ok(Some(Bytes::new()));
+        }
+        file.seek(std::io::SeekFrom::Start(start))
+            .await
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        let mut buf = vec![0u8; (end - start) as usize];
+        file.read_exact(&mut buf)
+            .await
+            .map_err(|e| AppError::Storage(e.to_string()))?;
+        Ok(Some(Bytes::from(buf)))
     }
 
     async fn delete(&self, key: &str) -> AppResult<bool> {

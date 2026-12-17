@@ -827,10 +827,16 @@ curl -s "$KEYSTONE_URL/api/bot/buckets" \
   -F "bucket=data" \
   -F "folder_id=" \
   -F "on_conflict=rename"</code></pre>
-                            <p class="mt-3 mb-2">Download a file by its user-file ID:</p>
+                            <p class="mt-3 mb-2">Download a file by its user-file ID (supports HTTP <code class="bg-indigo-50 text-indigo-700 rounded px-1 py-0.5 text-xs font-mono">Range</code> requests; a <code class="bg-indigo-50 text-indigo-700 rounded px-1 py-0.5 text-xs font-mono">206</code> response includes <code class="bg-indigo-50 text-indigo-700 rounded px-1 py-0.5 text-xs font-mono">Content-Range</code>):</p>
 <pre class="bg-gray-900 text-gray-100 rounded-lg p-4 overflow-x-auto text-xs leading-relaxed"><code>curl -L "$KEYSTONE_URL/api/bot/files/$FILE_ID/download" \
   -H "Authorization: Bearer $BOT_KEY" \
-  -o report.pdf</code></pre>
+  -o report.pdf
+
+# Download a byte range (e.g. for chunked/resumable downloads)
+curl -L "$KEYSTONE_URL/api/bot/files/$FILE_ID/download" \
+  -H "Authorization: Bearer $BOT_KEY" \
+  -H "Range: bytes=0-25165823" \
+  -o part-0.bin</code></pre>
                             <p class="mt-3 mb-2">Create a folder in a bucket:</p>
 <pre class="bg-gray-900 text-gray-100 rounded-lg p-4 overflow-x-auto text-xs leading-relaxed"><code>curl -s -X POST "$KEYSTONE_URL/api/bot/folders" \
   -H "Authorization: Bearer $BOT_KEY" \

@@ -302,6 +302,10 @@
         /* Files above this size use resumable chunked uploads (each chunk is a
            separate request, keeping requests well under reverse-proxy limits). */
         var CHUNKED_UPLOAD_THRESHOLD = 64 * 1024 * 1024;
+        /* Downloads are fetched in Range chunks so each response stays below
+           reverse-proxy body limits (Cloudflare Tunnel ~100 MB) and the server
+           only reads one range from disk at a time. */
+        var DOWNLOAD_CHUNK_SIZE = 24 * 1024 * 1024;
         /* AbortControllers for active downloads, kept outside Alpine's
            reactive proxy so calling abort() uses the raw controller. */
         var activeDownloadControllers = {};
@@ -2574,77 +2578,159 @@
 
                     var token = null;
                     try { token = localStorage.getItem('token'); } catch (e) {}
-                    var opts = {};
-                    if (token) opts.headers = { 'Authorization': 'Bearer ' + token };
+                    var signal = null;
                     if (typeof AbortController !== 'undefined') {
                         var controller = new AbortController();
                         activeDownloadControllers[entry.id] = controller;
-                        opts.signal = controller.signal;
+                        signal = controller.signal;
                     }
+                    var url = '/api/files/' + encodeURIComponent(entry.userFileId) + '/download';
+                    var parts = [];
+                    var received = 0;
+                    var total = 0;
+                    var contentType = '';
+                    var chunkFailures = 0;
+                    var finished = false;
 
-                    fetch('/api/files/' + encodeURIComponent(entry.userFileId) + '/download', opts)
-                        .then(function(r) {
-                            if (r.status === 401) { clearAuth(); window.location.href = '/login'; throw new Error('Session expired'); }
+                    function parseRangeTotal(header) {
+                        var m = /\/\s*(\d+)\s*$/.exec(header || '');
+                        return m ? parseInt(m[1], 10) : 0;
+                    }
+                    function captureHeaders(r) {
+                        if (!contentType) contentType = r.headers.get('content-type') || 'application/octet-stream';
+                        var cd = r.headers.get('content-disposition');
+                        if (cd) {
+                            var m = cd.match(/filename="?([^";\n]+)"?/i);
+                            if (m) {
+                                try { entry.name = decodeURIComponent(m[1]); } catch (e) { entry.name = m[1]; }
+                            }
+                        }
+                    }
+                    function readChunkBody(r) {
+                        var lastRender = 0;
+                        if (!r.body || typeof r.body.getReader !== 'function') {
+                            return r.arrayBuffer().then(function(buf) {
+                                if (buf && buf.byteLength) {
+                                    parts.push(new Uint8Array(buf));
+                                    received += buf.byteLength;
+                                    self.applyTransferProgress(entry, received, total);
+                                    self.refreshDownloads();
+                                    return buf.byteLength;
+                                }
+                                return 0;
+                            });
+                        }
+                        var reader = r.body.getReader();
+                        var chunkBytes = 0;
+                        function pump() {
+                            return reader.read().then(function(result) {
+                                if (result.done) return chunkBytes;
+                                var value = result.value;
+                                if (value && value.byteLength) {
+                                    parts.push(value);
+                                    chunkBytes += value.byteLength;
+                                    received += value.byteLength;
+                                    self.applyTransferProgress(entry, received, total);
+                                    var now = Date.now();
+                                    if (now - lastRender >= 100) {
+                                        lastRender = now;
+                                        self.refreshDownloads();
+                                    }
+                                }
+                                return pump();
+                            });
+                        }
+                        return pump();
+                    }
+                    function fetchRange() {
+                        var start = received;
+                        var end = total > 0
+                            ? Math.min(total - 1, start + DOWNLOAD_CHUNK_SIZE - 1)
+                            : start + DOWNLOAD_CHUNK_SIZE - 1;
+                        var headers = { 'Range': 'bytes=' + start + '-' + end };
+                        if (token) headers['Authorization'] = 'Bearer ' + token;
+                        var opts = { headers: headers };
+                        if (signal) opts.signal = signal;
+                        return fetch(url, opts).then(function(r) {
+                            if (r.status === 401) {
+                                clearAuth();
+                                window.location.href = '/login';
+                                throw new Error('Session expired');
+                            }
+                            if (r.status === 416 && received === 0) {
+                                /* Empty file: no satisfiable byte range exists. */
+                                return { partial: false, bytes: 0, empty: true };
+                            }
                             if (!r.ok) {
                                 return r.json().catch(function() { return {}; }).then(function(j) {
                                     throw new Error((j && (j.detail || j.message)) || 'Download failed');
                                 });
                             }
-                            var cd = r.headers.get('content-disposition');
-                            if (cd) {
-                                var m = cd.match(/filename="?([^";\n]+)"?/i);
-                                if (m) {
-                                    try { entry.name = decodeURIComponent(m[1]); } catch (e) { entry.name = m[1]; }
-                                }
+                            captureHeaders(r);
+                            var partial = r.status === 206;
+                            var rangeTotal = parseRangeTotal(r.headers.get('content-range'));
+                            if (rangeTotal > 0) {
+                                total = rangeTotal;
+                            } else if (!partial) {
+                                var cl = parseInt(r.headers.get('content-length') || '0', 10) || 0;
+                                if (cl > 0) total = cl;
                             }
-                            var total = parseInt(r.headers.get('content-length') || '0', 10) || 0;
-                            if (total > 0) entry.total = total;
+                            if (!partial && received > 0) {
+                                throw new Error('Server ignored byte range request');
+                            }
+                            self.applyTransferProgress(entry, received, total);
                             self.refreshDownloads();
-
-                            /* Fall back to a buffered blob when streaming reads
-                               are unavailable (older browsers). */
-                            if (!r.body || typeof r.body.getReader !== 'function') {
-                                return r.blob().then(function(blob) {
-                                    return { blob: blob, type: blob.type || 'application/octet-stream' };
-                                });
+                            return readChunkBody(r).then(function(bytesRead) {
+                                return { partial: partial, bytes: bytesRead };
+                            });
+                        });
+                    }
+                    function fetchAll() {
+                        if (entry.status !== 'downloading') return Promise.resolve();
+                        return fetchRange().then(function(res) {
+                            if (entry.status !== 'downloading' || finished) return;
+                            if (!res.partial) {
+                                finished = true;
+                                return;
                             }
-
-                            var reader = r.body.getReader();
-                            var chunks = [];
-                            var received = 0;
-                            var lastRender = 0;
-                            function pump() {
-                                return reader.read().then(function(result) {
-                                    if (result.done) {
-                                        return { chunks: chunks, type: r.headers.get('content-type') || 'application/octet-stream' };
-                                    }
-                                    var value = result.value;
-                                    if (value) {
-                                        chunks.push(value);
-                                        received += value.byteLength;
-                                        self.applyTransferProgress(entry, received, entry.total);
-                                        var now = Date.now();
-                                        if (now - lastRender >= 100) {
-                                            lastRender = now;
-                                            self.refreshDownloads();
-                                        }
-                                    }
-                                    return pump();
-                                });
+                            if (res.bytes <= 0) {
+                                finished = true;
+                                return;
                             }
-                            return pump();
-                        })
-                        .then(function(result) {
-                            if (entry.status !== 'downloading') return;
-                            var blob = result.blob || new Blob(result.chunks || [], { type: result.type || 'application/octet-stream' });
-                            var url = URL.createObjectURL(blob);
+                            if (total > 0 && received >= total) {
+                                finished = true;
+                                return;
+                            }
+                            if (total === 0 && res.bytes < DOWNLOAD_CHUNK_SIZE) {
+                                finished = true;
+                                return;
+                            }
+                            chunkFailures = 0;
+                            return fetchAll();
+                        }).catch(function(err) {
+                            if (entry.status === 'cancelled' || (err && err.name === 'AbortError')) {
+                                throw err;
+                            }
+                            chunkFailures++;
+                            if (chunkFailures > 3) throw err;
+                            return new Promise(function(resolve) {
+                                setTimeout(resolve, 500 * chunkFailures);
+                            }).then(fetchAll);
+                        });
+                    }
+
+                    fetchAll()
+                        .then(function() {
+                            if (entry.status !== 'downloading' || !finished) return;
+                            var blob = new Blob(parts, { type: contentType || 'application/octet-stream' });
+                            var urlObj = URL.createObjectURL(blob);
                             var a = document.createElement('a');
-                            a.href = url;
+                            a.href = urlObj;
                             a.download = entry.name || 'download';
                             document.body.appendChild(a);
                             a.click();
                             document.body.removeChild(a);
-                            setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
+                            setTimeout(function() { URL.revokeObjectURL(urlObj); }, 1000);
                             delete activeDownloadControllers[entry.id];
                             entry.loaded = blob.size;
                             if (!entry.total) entry.total = blob.size;

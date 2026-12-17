@@ -150,6 +150,7 @@ pub async fn download_orphaned_file(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Path(id): Path<Uuid>,
+    req_headers: HeaderMap,
 ) -> Result<Response<Body>, AppError> {
     auth.require_admin()?;
 
@@ -174,11 +175,37 @@ pub async fn download_orphaned_file(
             .ok_or_else(|| AppError::Internal("storage backend not found".into()))?
     };
 
-    let data = backend
-        .get(&storage_obj.storage_path)
-        .await
-        .map_err(|e| AppError::Storage(e.to_string()))?
-        .ok_or_else(|| AppError::NotFound("file data not found in storage".into()))?;
+    let total_size = file.size.max(0) as u64;
+    let (status, content_range, data) =
+        match crate::api::controllers::files::parse_download_range(&req_headers, total_size) {
+            crate::api::controllers::files::DownloadRange::Unsatisfiable => {
+                return Ok(crate::api::controllers::files::range_not_satisfiable(total_size));
+            }
+            crate::api::controllers::files::DownloadRange::Partial(start, end) => {
+                let data = backend
+                    .get_range(&storage_obj.storage_path, start, end + 1)
+                    .await
+                    .map_err(|e| AppError::Storage(e.to_string()))?
+                    .ok_or_else(|| AppError::NotFound("file data not found in storage".into()))?;
+                if data.is_empty() {
+                    return Ok(crate::api::controllers::files::range_not_satisfiable(total_size));
+                }
+                let actual_end = start + data.len() as u64 - 1;
+                (
+                    StatusCode::PARTIAL_CONTENT,
+                    Some(format!("bytes {start}-{actual_end}/{total_size}")),
+                    data,
+                )
+            }
+            crate::api::controllers::files::DownloadRange::Full => {
+                let data = backend
+                    .get(&storage_obj.storage_path)
+                    .await
+                    .map_err(|e| AppError::Storage(e.to_string()))?
+                    .ok_or_else(|| AppError::NotFound("file data not found in storage".into()))?;
+                (StatusCode::OK, None, data)
+            }
+        };
 
     // Name from the most recent reference (tombstone included), falling back
     // to the physical record; mime from the physical row, sanitized at upload.
@@ -216,9 +243,17 @@ pub async fn download_orphaned_file(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     headers.insert(header::CONTENT_LENGTH, data.len().into());
+    if let Some(cr) = content_range {
+        headers.insert(
+            header::CONTENT_RANGE,
+            cr.parse()
+                .map_err(|_| AppError::Internal("invalid content-range header".into()))?,
+        );
+    }
 
-    Ok((StatusCode::OK, headers, data).into_response())
+    Ok((status, headers, data).into_response())
 }
 
 /// DELETE /api/admin/orphaned-files/:id — purge a single orphaned physical

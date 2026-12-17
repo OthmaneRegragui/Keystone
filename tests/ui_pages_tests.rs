@@ -1055,3 +1055,20 @@ fn test_bots_page_api_docs_modal() {
         "API docs modal should document resumable chunked uploads"
     );
 }
+
+#[test]
+fn test_files_page_chunked_range_download() {
+    let html = versioned(FILES_HTML);
+    assert!(
+        html.contains("DOWNLOAD_CHUNK_SIZE") && html.contains("'Range': 'bytes=' + start + '-' + end"),
+        "downloads should be requested in byte ranges so each response stays under proxy limits"
+    );
+    assert!(
+        html.contains("r.status === 206") && html.contains("r.status === 416"),
+        "chunked downloads should handle partial content and empty-file ranges"
+    );
+    assert!(
+        html.contains("if (total > 0 && received >= total)") && html.contains("fetchAll()"),
+        "range downloads should continue until the full file is assembled"
+    );
+}

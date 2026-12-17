@@ -43,6 +43,28 @@ pub trait StorageBackend: Send + Sync {
     /// Returns `Ok(None)` when the key does not exist.
     async fn get(&self, key: &str) -> AppResult<Option<Bytes>>;
 
+    /// Retrieve the byte range `start..end` (end exclusive) of a blob by key.
+    ///
+    /// Returns `Ok(None)` when the key does not exist. The range is clamped to
+    /// the blob length, so callers should not assume the returned buffer is
+    /// exactly `end - start` bytes. Backends that can read ranges without
+    /// loading the whole object (local disk) should override this so large
+    /// downloads stay memory-bounded.
+    async fn get_range(
+        &self,
+        key: &str,
+        start: u64,
+        end: u64,
+    ) -> AppResult<Option<Bytes>> {
+        let Some(data) = self.get(key).await? else {
+            return Ok(None);
+        };
+        let len = data.len() as u64;
+        let start = start.min(len);
+        let end = end.min(len).max(start);
+        Ok(Some(data.slice(start as usize..end as usize)))
+    }
+
     /// Delete a blob by key.
     ///
     /// Returns `Ok(true)` when the key existed and was removed, `Ok(false)` when the

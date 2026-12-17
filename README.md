@@ -141,6 +141,8 @@ Resumable chunked uploads keep every HTTP request small enough to pass through a
 
 Chunks are staged on disk under `<first storage path>/.keystone-uploads/` (or the system temp directory when no local path is configured). Sessions expire after 24 hours of inactivity and a background worker removes expired sessions and their staged chunks. Completion runs the same validation, quotas, deduplication, native-layout, FTP and bot rules as `POST /api/files`, then leaves the final file and staged data cleaned up. The same routes are available under `/api/bot/files/uploads*` for bot keys.
 
+Downloads support HTTP byte ranges on `/api/files/:id/download`, `/api/files/:id/raw`, `/api/bot/files/*`, shared-link and orphaned-file downloads. The web UI fetches large files as sequential 24 MB range requests (`Range: bytes=start-end`), so each response stays below reverse-proxy response limits, the server reads only that range from disk, and a failed chunk can resume from the exact byte offset. Range responses return `206 Partial Content` with `Content-Range`; out-of-bounds ranges return `416`. Clients that omit `Range` still receive the full file (`200 OK`) with `Accept-Ranges: bytes`.
+
 In the Docker deployment `STORAGE_LOCAL_PATHS` is taken from `.env` (compose default: `/mnt/keystone/data`). Inside the container, bucket files land at:
 
 ```
@@ -452,7 +454,7 @@ Query params: `page` (default `1`), `per_page` (default `20`, max `100`), `searc
 **Response (200):** single `FileDto`. **Errors:** `404`.
 
 #### GET `/api/files/:id/download` — Download File
-**Response (200):** binary stream. Headers: `content-type` (MIME, fallback `application/octet-stream`), `content-disposition: attachment; filename="<sanitized>"`, `content-length`. **Errors:** `404`, `403` no download permission.
+**Response (200):** binary stream. Headers: `content-type` (MIME, fallback `application/octet-stream`), `content-disposition: attachment; filename="<sanitized>"`, `content-length`, `accept-ranges: bytes`. Send `Range: bytes=start-end` (or `bytes=start-`, `bytes=-suffix`) to receive `206 Partial Content` with `content-range`; invalid/out-of-bounds ranges return `416` with `content-range: bytes */<size>`. **Errors:** `404`, `403` no download permission, `416` range not satisfiable.
 
 #### GET `/api/files/:id/raw` — Raw File Content (inline)
 Same bytes as download but served with `content-disposition: inline`, so the browser renders images, videos, PDFs, etc. instead of saving them. Same auth and permission checks as download.

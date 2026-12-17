@@ -1863,6 +1863,7 @@ async fn serve_file(
     auth_user: &AuthUser,
     id: Uuid,
     disposition: &'static str,
+    req_headers: &HeaderMap,
 ) -> Result<Response<Body>, AppError> {
     auth_user.require_scope("files:read")?;
     auth_user.require_bot_capability(BotCapability::Download)?;
@@ -1919,11 +1920,35 @@ async fn serve_file(
             .ok_or_else(|| AppError::Internal("storage backend not found".into()))?
     };
 
-    let data = backend
-        .get(&storage_obj.storage_path)
-        .await
-        .map_err(|e| AppError::Storage(e.to_string()))?
-        .ok_or_else(|| AppError::NotFound("file data not found in storage".into()))?;
+    let total_size = file.size.max(0) as u64;
+    let parsed_range = parse_download_range(req_headers, total_size);
+    let (status, content_range, data) = match parsed_range {
+        DownloadRange::Unsatisfiable => return Ok(range_not_satisfiable(total_size)),
+        DownloadRange::Partial(start, end) => {
+            let data = backend
+                .get_range(&storage_obj.storage_path, start, end + 1)
+                .await
+                .map_err(|e| AppError::Storage(e.to_string()))?
+                .ok_or_else(|| AppError::NotFound("file data not found in storage".into()))?;
+            if data.is_empty() {
+                return Ok(range_not_satisfiable(total_size));
+            }
+            let actual_end = start + data.len() as u64 - 1;
+            (
+                StatusCode::PARTIAL_CONTENT,
+                Some(format!("bytes {start}-{actual_end}/{total_size}")),
+                data,
+            )
+        }
+        DownloadRange::Full => {
+            let data = backend
+                .get(&storage_obj.storage_path)
+                .await
+                .map_err(|e| AppError::Storage(e.to_string()))?
+                .ok_or_else(|| AppError::NotFound("file data not found in storage".into()))?;
+            (StatusCode::OK, None, data)
+        }
+    };
 
     let content_type = user_file
         .mime_type
@@ -1972,7 +1997,15 @@ async fn serve_file(
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
     );
+    headers.insert("accept-ranges", HeaderValue::from_static("bytes"));
     headers.insert("content-length", data.len().into());
+    if let Some(cr) = content_range {
+        headers.insert(
+            "content-range",
+            cr.parse()
+                .map_err(|_| AppError::Internal("invalid content-range header".into()))?,
+        );
+    }
 
     // Belt-and-braces for the raw endpoint: sandbox anything rendered inline so
     // even a browser MIME-confusion or a future inline-safe type regression
@@ -1984,7 +2017,84 @@ async fn serve_file(
         );
     }
 
-    Ok((StatusCode::OK, headers, data).into_response())
+    Ok((status, headers, data).into_response())
+}
+
+/// Parsed single-range `Range` request header.
+pub(crate) enum DownloadRange {
+    /// No (usable) range header: serve the whole object with `200 OK`.
+    Full,
+    /// Inclusive byte bounds, already clamped to the object size.
+    Partial(u64, u64),
+    /// Header was present but malformed or unsatisfiable: reply `416`.
+    Unsatisfiable,
+}
+
+/// Parse a `Range: bytes=...` header for an object of `total` bytes.
+///
+/// Only a single range is supported. Unknown units are ignored per RFC 9110
+/// (serve the full representation); malformed or out-of-bounds ranges produce
+/// `Unsatisfiable` so the client gets a `416` with `Content-Range: bytes */N`.
+pub(crate) fn parse_download_range(req_headers: &HeaderMap, total: u64) -> DownloadRange {
+    let Some(raw) = req_headers.get("range").and_then(|v| v.to_str().ok()) else {
+        return DownloadRange::Full;
+    };
+    let raw = raw.trim();
+    let Some(spec) = raw.strip_prefix("bytes=") else {
+        // Unsupported range unit: ignore the header.
+        return DownloadRange::Full;
+    };
+    if spec.contains(',') {
+        // Multi-range responses are not implemented; serving the full object
+        // is an allowed response to a Range request.
+        return DownloadRange::Full;
+    }
+    if total == 0 {
+        return DownloadRange::Unsatisfiable;
+    }
+    let Some((start_s, end_s)) = spec.trim().split_once('-') else {
+        return DownloadRange::Unsatisfiable;
+    };
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+    if start_s.is_empty() {
+        // Suffix range: last N bytes.
+        let Ok(suffix) = end_s.parse::<u64>() else {
+            return DownloadRange::Unsatisfiable;
+        };
+        if suffix == 0 {
+            return DownloadRange::Unsatisfiable;
+        }
+        let start = total.saturating_sub(suffix);
+        return DownloadRange::Partial(start, total - 1);
+    }
+    let Ok(start) = start_s.parse::<u64>() else {
+        return DownloadRange::Unsatisfiable;
+    };
+    if start >= total {
+        return DownloadRange::Unsatisfiable;
+    }
+    let end = if end_s.is_empty() {
+        total - 1
+    } else {
+        let Ok(end) = end_s.parse::<u64>() else {
+            return DownloadRange::Unsatisfiable;
+        };
+        if end < start {
+            return DownloadRange::Unsatisfiable;
+        }
+        end.min(total - 1)
+    };
+    DownloadRange::Partial(start, end)
+}
+
+pub(crate) fn range_not_satisfiable(total: u64) -> Response<Body> {
+    let mut headers = HeaderMap::new();
+    headers.insert("accept-ranges", HeaderValue::from_static("bytes"));
+    if let Ok(v) = format!("bytes */{total}").parse() {
+        headers.insert("content-range", v);
+    }
+    (StatusCode::RANGE_NOT_SATISFIABLE, headers, "Range Not Satisfiable").into_response()
 }
 
 /// Download a file as an attachment (the browser saves it instead of rendering).
@@ -1992,8 +2102,9 @@ pub async fn download_file(
     State(state): State<Arc<AppState>>,
     auth_user: AuthUser,
     Path(id): Path<Uuid>,
+    req_headers: HeaderMap,
 ) -> Result<Response<Body>, AppError> {
-    serve_file(&state, &auth_user, id, "attachment").await
+    serve_file(&state, &auth_user, id, "attachment", &req_headers).await
 }
 
 /// Serve a file's raw bytes inline so the browser renders them (images, videos,
@@ -2003,8 +2114,9 @@ pub async fn raw_file(
     State(state): State<Arc<AppState>>,
     auth_user: AuthUser,
     Path(id): Path<Uuid>,
+    req_headers: HeaderMap,
 ) -> Result<Response<Body>, AppError> {
-    serve_file(&state, &auth_user, id, "inline").await
+    serve_file(&state, &auth_user, id, "inline", &req_headers).await
 }
 
 /// Resolve a file for the read-only preview endpoints. Mirrors the read gate
