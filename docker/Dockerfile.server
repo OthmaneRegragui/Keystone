@@ -51,7 +51,7 @@ RUN --mount=type=cache,id=keystone-cargo-registry,target=/usr/local/cargo/regist
 # --- Runtime ---
 FROM debian:bookworm-slim
 
-RUN apt-get update && apt-get install -y ca-certificates libpq5 curl && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y ca-certificates libpq5 curl ffmpeg poppler-utils && rm -rf /var/lib/apt/lists/*
 
 RUN useradd -m -s /bin/bash keystone
 

@@ -144,7 +144,7 @@ pub async fn reset_db(db: &Database) {
             files, users, api_keys, storage_objects, audit_logs, \
             admin_settings, buckets, user_groups, group_members, group_buckets, \
             connections, storage_paths, user_folders, user_files, refresh_tokens, \
-            backup_jobs \
+            backup_jobs, file_previews \
          CASCADE",
     )
     .execute(db.pool())

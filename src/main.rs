@@ -213,6 +213,22 @@ async fn main() {
         keystone::utils::workers::backup::run_backup_scheduler(backup_state, backup_shutdown).await;
     });
 
+    // Background preview generation: thumbnails for images/videos/PDFs and
+    // text excerpts for plain text and Word/Excel documents. Polls at the
+    // configured worker interval so uploads are picked up promptly.
+    let preview_shutdown = shutdown_tx.subscribe();
+    let preview_state = state.clone();
+    let preview_interval =
+        Duration::from_millis(settings.worker.poll_interval_ms.max(250));
+    tokio::spawn(async move {
+        keystone::utils::workers::preview::run_preview_worker(
+            preview_state,
+            preview_interval,
+            preview_shutdown,
+        )
+        .await;
+    });
+
     // axum's default body limit (2 MiB) would otherwise reject multipart
     // uploads larger than that before the handler's own per-field cap applies.
     let upload_limit = settings

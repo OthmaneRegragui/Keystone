@@ -8,6 +8,266 @@
     <script defer src="/static/vendor/alpine.min.js"></script>
     <script src="/static/vendor/tailwind.min.js"></script>
     <link rel="stylesheet" href="/static/app-theme.css?v=__KEYSTONE_VERSION__">
+    <style>
+        /* ── Resizable preview window ── */
+        .preview-window {
+            position: fixed;
+            display: flex;
+            flex-direction: column;
+            background: #fff;
+            border-radius: 14px;
+            box-shadow: 0 25px 80px rgba(0,0,0,.45), 0 0 0 1px rgba(0,0,0,.08);
+            overflow: hidden;
+            min-width: 360px;
+            min-height: 260px;
+        }
+        .preview-window.preview-maximized { border-radius: 0; box-shadow: none; }
+        .preview-titlebar {
+            display: flex; align-items: center; gap: .75rem;
+            padding: .6rem .9rem; background: #f8fafc;
+            border-bottom: 1px solid #e5e7eb; cursor: move;
+            user-select: none; flex-shrink: 0;
+        }
+        .preview-titlebar button { cursor: pointer; }
+        .preview-type-badge {
+            display: inline-flex; align-items: center; padding: 2px 8px;
+            border-radius: 999px; font-size: 10px; font-weight: 700;
+            letter-spacing: .04em; text-transform: uppercase;
+            background: #eef2ff; color: #4338ca; white-space: nowrap;
+        }
+        .preview-resize-handle { position: absolute; z-index: 30; }
+        .preview-toolbar {
+            display: flex; align-items: center; gap: .6rem;
+            padding: .4rem .75rem; background: #fff;
+            border-bottom: 1px solid #e5e7eb; font-size: 12px;
+            color: #4b5563; flex-shrink: 0;
+        }
+        .preview-toolbtn {
+            display: inline-flex; align-items: center; justify-content: center;
+            padding: 4px 9px; border-radius: 6px; font-size: 12px;
+            color: #374151; background: transparent; border: 1px solid transparent;
+        }
+        .preview-toolbtn:hover { background: #f3f4f6; border-color: #e5e7eb; }
+
+        /* Word-like document view */
+        .preview-doc-canvas { background: #e8eaed; }
+        .preview-page {
+            width: 816px; min-height: 1056px; margin: 24px auto 48px;
+            background: #fff; padding: 72px 88px;
+            box-shadow: 0 1px 4px rgba(0,0,0,.18), 0 8px 24px rgba(0,0,0,.08);
+            color: #1f2937; font-family: Calibri, Carlito, 'Segoe UI', Arial, sans-serif;
+            font-size: 15px; line-height: 1.68;
+        }
+        .preview-page p { margin: 0 0 .7em; white-space: pre-wrap; word-break: break-word; }
+        .preview-page p.preview-doc-empty { height: .9em; margin: 0; }
+
+        /* Excel-like spreadsheet view */
+        .xl-grid {
+            border-collapse: separate; border-spacing: 0; table-layout: fixed;
+            font-family: Calibri, Carlito, 'Segoe UI', Arial, sans-serif;
+            font-size: 13px; color: #1f2937; background: #fff;
+        }
+        .xl-grid th, .xl-grid td { border-right: 1px solid #d4d7dc; border-bottom: 1px solid #d4d7dc; }
+        .xl-colhdr, .xl-rowhdr, .xl-corner {
+            background: #f1f3f5; color: #495057; font-weight: 600;
+            font-size: 11px; text-align: center; user-select: none;
+        }
+        .xl-colhdr { position: sticky; top: 0; z-index: 3; height: 24px; min-width: 104px; max-width: 104px; }
+        .xl-rowhdr { position: sticky; left: 0; z-index: 2; width: 44px; min-width: 44px; max-width: 44px; }
+        .xl-corner { position: sticky; top: 0; left: 0; z-index: 4; width: 44px; min-width: 44px; }
+        .xl-cell {
+            width: 104px; max-width: 104px; height: 24px; padding: 2px 6px;
+            white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+            vertical-align: middle; cursor: cell; background: #fff;
+        }
+        .xl-cell.xl-num { text-align: right; }
+        .xl-cell.xl-selected { box-shadow: inset 0 0 0 2px #4f46e5; background: #eef2ff; }
+        .xl-grid tbody tr:hover td.xl-cell:not(.xl-selected) { background: #f8fafc; }
+        .xl-sheet-tabs {
+            display: flex; align-items: center; gap: 2px; padding: 3px 8px;
+            background: #f1f3f5; border-top: 1px solid #d4d7dc;
+            overflow-x: auto; flex-shrink: 0;
+        }
+        .xl-sheet-tab {
+            padding: 4px 14px; font-size: 12px; color: #495057;
+            border: 1px solid transparent; border-radius: 4px; white-space: nowrap;
+        }
+        .xl-sheet-tab:hover { background: #e2e6ea; }
+        .xl-sheet-tab.xl-sheet-active {
+            background: #fff; color: #111827; font-weight: 600;
+            border-color: #d4d7dc; box-shadow: 0 1px 0 #fff;
+        }
+
+        /* Code/text editor view */
+        .preview-editor { background: #1e1e1e; }
+        .preview-editor-toolbar { background: #252526; border-bottom-color: #3c3c3c; color: #b8b8b8; }
+        .preview-editor-toolbar .preview-toolbtn { color: #d4d4d4; }
+        .preview-editor-toolbar .preview-toolbtn:hover { background: #333336; border-color: #464649; }
+        .preview-code-scroll { background: #1e1e1e; }
+        .preview-code-inner {
+            font-family: 'Cascadia Code', Consolas, Menlo, 'DejaVu Sans Mono', monospace;
+            font-size: 13px; line-height: 1.55; min-width: max-content;
+            padding: 8px 0 24px; color: #d4d4d4;
+        }
+        .preview-code-line { display: flex; min-height: 1.55em; }
+        .preview-code-line .ln {
+            flex: 0 0 60px; position: sticky; left: 0; padding-right: 14px;
+            text-align: right; color: #858585; background: #252526; user-select: none;
+        }
+        .preview-code-line .lc { flex: 1; padding: 0 18px; white-space: pre; }
+        .preview-code-wrap .preview-code-inner { min-width: 0; }
+        .preview-code-wrap .preview-code-line .lc { white-space: pre-wrap; word-break: break-word; }
+
+        /* ── Preview theming (independent light/dark switch) ── */
+        .preview-window {
+            --pv-bg: #ffffff;
+            --pv-surface: #f8fafc;
+            --pv-surface-2: #f1f5f9;
+            --pv-border: #e5e7eb;
+            --pv-border-strong: #d4d7dc;
+            --pv-text: #111827;
+            --pv-muted: #6b7280;
+            --pv-faint: #9ca3af;
+            --pv-hover: #eef2f7;
+            --pv-accent: #4f46e5;
+            --pv-accent-soft: #eef2ff;
+            --pv-accent-soft-border: #c7d2fe;
+            --pv-canvas: #e8eaed;
+            --pv-paper: #ffffff;
+            --pv-paper-text: #1f2937;
+            --pv-paper-border: rgba(15, 23, 42, .06);
+            --pv-paper-shadow: 0 1px 4px rgba(0,0,0,.18), 0 8px 24px rgba(0,0,0,.08);
+            --pv-grid-header-bg: #f1f3f5;
+            --pv-grid-header-text: #495057;
+            --pv-grid-bg: #ffffff;
+            --pv-grid-text: #1f2937;
+            --pv-grid-border: #d4d7dc;
+            --pv-grid-hover: #f8fafc;
+            --pv-grid-selected: #eef2ff;
+            --pv-editor-bg: #ffffff;
+            --pv-editor-gutter-bg: #f3f4f6;
+            --pv-editor-gutter-text: #8c959f;
+            --pv-editor-text: #24292f;
+            --pv-editor-border: #e5e7eb;
+            --pv-media-bg: #111827;
+            background: var(--pv-bg);
+            color: var(--pv-text);
+        }
+        .preview-window.preview-dark {
+            --pv-bg: #1a1a1f;
+            --pv-surface: #202027;
+            --pv-surface-2: #26262e;
+            --pv-border: #2d2d34;
+            --pv-border-strong: #3b3b45;
+            --pv-text: #e8e8ea;
+            --pv-muted: #a3a3ac;
+            --pv-faint: #6f6f7a;
+            --pv-hover: #2a2a33;
+            --pv-accent: #a5b4fc;
+            --pv-accent-soft: #2b3152;
+            --pv-accent-soft-border: #3c477a;
+            --pv-canvas: #111114;
+            --pv-paper: #24242c;
+            --pv-paper-text: #e6e6ea;
+            --pv-paper-border: rgba(255, 255, 255, .06);
+            --pv-paper-shadow: 0 2px 8px rgba(0,0,0,.45), 0 12px 32px rgba(0,0,0,.35);
+            --pv-grid-header-bg: #26262f;
+            --pv-grid-header-text: #b4b4c0;
+            --pv-grid-bg: #1e1e25;
+            --pv-grid-text: #e4e4ea;
+            --pv-grid-border: #343440;
+            --pv-grid-hover: #272732;
+            --pv-grid-selected: #2b3152;
+            --pv-editor-bg: #16161a;
+            --pv-editor-gutter-bg: #1c1c22;
+            --pv-editor-gutter-text: #6f6f7a;
+            --pv-editor-text: #d4d4dc;
+            --pv-editor-border: #2d2d34;
+            --pv-media-bg: #0b0b0e;
+            color-scheme: dark;
+        }
+        .preview-window.preview-maximized { border-radius: 0; }
+        .preview-window .preview-titlebar { background: var(--pv-surface); border-bottom-color: var(--pv-border); }
+        .preview-window .preview-type-badge { background: var(--pv-accent-soft); color: var(--pv-accent); }
+        .preview-window .preview-toolbar { background: var(--pv-surface); border-bottom-color: var(--pv-border); color: var(--pv-muted); }
+        .preview-window .preview-toolbtn { color: var(--pv-text); }
+        .preview-window .preview-toolbtn:hover { background: var(--pv-hover); border-color: var(--pv-border); }
+        .preview-window .preview-doc-canvas { background: var(--pv-canvas); }
+        .preview-window .preview-page {
+            background: var(--pv-paper);
+            color: var(--pv-paper-text);
+            border: 1px solid var(--pv-paper-border);
+            box-shadow: var(--pv-paper-shadow);
+        }
+        .preview-window .xl-grid { color: var(--pv-grid-text); background: var(--pv-grid-bg); }
+        .preview-window .xl-grid th, .preview-window .xl-grid td { border-color: var(--pv-grid-border); }
+        .preview-window .xl-colhdr, .preview-window .xl-rowhdr, .preview-window .xl-corner {
+            background: var(--pv-grid-header-bg); color: var(--pv-grid-header-text);
+        }
+        .preview-window .xl-cell { background: var(--pv-grid-bg); color: var(--pv-grid-text); }
+        .preview-window .xl-cell.xl-selected { background: var(--pv-grid-selected); box-shadow: inset 0 0 0 2px var(--pv-accent); }
+        .preview-window .xl-grid tbody tr:hover td.xl-cell:not(.xl-selected) { background: var(--pv-grid-hover); }
+        .preview-window .xl-sheet-tabs { background: var(--pv-grid-header-bg); border-top-color: var(--pv-grid-border); }
+        .preview-window .xl-sheet-tab { color: var(--pv-grid-header-text); }
+        .preview-window .xl-sheet-tab:hover { background: var(--pv-grid-hover); }
+        .preview-window .xl-sheet-tab.xl-sheet-active {
+            background: var(--pv-grid-bg); color: var(--pv-grid-text); border-color: var(--pv-grid-border);
+        }
+        .preview-window .preview-excel { background: var(--pv-grid-bg); }
+        .preview-window .preview-editor { background: var(--pv-editor-bg); }
+        .preview-window .preview-editor-toolbar { background: var(--pv-surface); border-bottom-color: var(--pv-border); color: var(--pv-muted); }
+        .preview-window .preview-editor-toolbar .preview-toolbtn { color: var(--pv-text); }
+        .preview-window .preview-editor-toolbar .preview-toolbtn:hover { background: var(--pv-hover); border-color: var(--pv-border); }
+        .preview-window .preview-code-scroll { background: var(--pv-editor-bg); }
+        .preview-window .preview-code-inner { color: var(--pv-editor-text); }
+        .preview-window .preview-code-line .ln {
+            color: var(--pv-editor-gutter-text); background: var(--pv-editor-gutter-bg);
+            border-right: 1px solid var(--pv-editor-border);
+        }
+        /* Keep preview surfaces independent from the page theme. */
+        html body .preview-window .bg-white { background-color: var(--pv-bg) !important; }
+        html body .preview-window .bg-neutral-900 { background-color: var(--pv-media-bg) !important; }
+        html body .preview-window .bg-gray-50,
+        html body .preview-window .bg-gray-100 { background-color: var(--pv-surface-2) !important; }
+        html body .preview-window .border-gray-300,
+        html body .preview-window .border-gray-200 { border-color: var(--pv-border-strong) !important; }
+        html body .preview-window .text-gray-900,
+        html body .preview-window .text-gray-800,
+        html body .preview-window .text-gray-700 { color: var(--pv-text) !important; }
+        html body .preview-window .text-gray-600,
+        html body .preview-window .text-gray-500 { color: var(--pv-muted) !important; }
+        html body .preview-window .text-gray-400,
+        html body .preview-window .text-gray-300 { color: var(--pv-faint) !important; }
+        html body .preview-window .hover\:bg-gray-100:hover { background-color: var(--pv-hover) !important; }
+        html body .preview-window .hover\:text-gray-600:hover,
+        html body .preview-window .hover\:text-gray-700:hover { color: var(--pv-text) !important; }
+        html body .preview-window .hover\:text-indigo-600:hover { color: var(--pv-accent) !important; }
+        .preview-window ::-webkit-scrollbar { width: 12px; height: 12px; }
+        .preview-window ::-webkit-scrollbar-track { background: transparent; }
+        .preview-window ::-webkit-scrollbar-thumb {
+            background: var(--pv-border-strong); border-radius: 999px;
+            border: 3px solid transparent; background-clip: content-box;
+        }
+        .preview-window ::-webkit-scrollbar-thumb:hover { background: var(--pv-faint); background-clip: content-box; }
+
+        /* Light/dark switch inside the preview title bar */
+        .preview-theme-switch {
+            position: relative; display: inline-flex; align-items: center; flex-shrink: 0;
+            width: 44px; height: 24px; margin: 0 4px; border-radius: 999px;
+            background: var(--pv-surface-2); border: 1px solid var(--pv-border-strong);
+            transition: background .18s ease, border-color .18s ease;
+        }
+        .preview-theme-switch:hover { border-color: var(--pv-accent); }
+        .preview-theme-switch.is-dark { background: var(--pv-accent-soft); border-color: var(--pv-accent-soft-border); }
+        .preview-theme-switch .knob {
+            position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%;
+            display: flex; align-items: center; justify-content: center;
+            background: var(--pv-bg); color: var(--pv-accent);
+            box-shadow: 0 1px 3px rgba(0,0,0,.25);
+            transition: transform .18s ease, background .18s ease, color .18s ease;
+        }
+        .preview-theme-switch.is-dark .knob { transform: translateX(20px); }
+    </style>
     <script>
         (function() {
             // Light/dark theme: saved choice wins, otherwise follow the OS.
@@ -127,9 +387,20 @@
                 moveTargetFolder: null,
                 /* context menu */
                 ctxMenu: { show: false, x: 0, y: 0, type: '', item: null },
-                /* image/video preview modal */
-                preview: { show: false, url: '', name: '', mime: '', size: 0, fileId: null, kind: '' },
+                /* preview window (worker-generated thumbnails/text, resizable) */
+                preview: {
+                    show: false, url: '', name: '', mime: '', size: 0, fileId: null,
+                    mediaType: '', kind: '', text: '', status: '', error: '', loading: false,
+                    playable: false, wrap: false, zoom: 100, dark: false,
+                    wordLines: [], sheets: [], sheetIndex: 0, sheetHtml: '',
+                    cellRef: 'A1', cellValue: '', selectedRow: 0, selectedCol: 0,
+                    lines: [], codeHtml: '', copied: false
+                },
+                previewBox: { x: 0, y: 0, w: 0, h: 0 },
+                previewMaximized: false,
                 _previewUrl: '',
+                _previewMoveHandler: null,
+                _previewUpHandler: null,
                 /* multi-select */
                 selectedIds: [],
                 selectedFolderIds: [],
@@ -1525,35 +1796,428 @@
                         self.loadFolder();
                     }).catch(function() { alert(self.modalMode === 'move' ? 'Move failed' : 'Copy failed'); });
                 },
-                /* ── Preview (images/videos) ── */
+                /* ── Preview (worker-generated thumbnails + text excerpts) ── */
                 isImageFile: function(mime) { return !!mime && mime.indexOf('image/') === 0; },
                 isVideoFile: function(mime) { return !!mime && mime.indexOf('video/') === 0; },
-                isPreviewable: function(mime) { return this.isImageFile(mime) || this.isVideoFile(mime); },
+                fileExt: function(name) {
+                    name = (name || '').toLowerCase();
+                    var i = name.lastIndexOf('.');
+                    return i > 0 ? name.slice(i + 1) : '';
+                },
+                previewType: function(mime, name) {
+                    mime = (mime || '').toLowerCase();
+                    var ext = this.fileExt(name);
+                    if ((mime.indexOf('image/') === 0 && mime !== 'image/svg+xml') ||
+                        ['png','jpg','jpeg','jpe','gif','webp','bmp','ico','tif','tiff','avif'].indexOf(ext) >= 0) return 'image';
+                    if (mime.indexOf('video/') === 0 ||
+                        ['mp4','m4v','webm','mov','mkv','avi','mpg','mpeg','wmv','3gp','ts'].indexOf(ext) >= 0) return 'video';
+                    if (mime === 'application/pdf' || ext === 'pdf') return 'pdf';
+                    if (mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+                        mime === 'application/msword' || ext === 'docx') return 'word';
+                    if (mime === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' ||
+                        mime === 'application/vnd.ms-excel' || ['xlsx','xlsm','xls'].indexOf(ext) >= 0) return 'excel';
+                    if (mime.indexOf('text/') === 0 ||
+                        ['application/json','application/xml','application/javascript','application/x-javascript','application/x-yaml','application/yaml','application/toml','application/x-sh'].indexOf(mime) >= 0 ||
+                        ['txt','md','markdown','log','csv','tsv','json','xml','yaml','yml','toml','ini','cfg','conf','html','htm','css','js','mjs','cjs','ts','tsx','jsx','rs','py','java','c','h','cpp','hpp','go','rb','php','sh','sql'].indexOf(ext) >= 0) return 'text';
+                    return '';
+                },
+                isPreviewable: function(mime, name) { return this.previewType(mime, name) !== ''; },
+                previewTypeLabel: function() {
+                    var p = this.preview;
+                    if (p.mediaType === 'text') {
+                        var ext = this.fileExt(p.name);
+                        return ext ? ext.toUpperCase() : 'Text';
+                    }
+                    if (p.mediaType === 'word') return 'Word';
+                    if (p.mediaType === 'excel') return 'Excel';
+                    if (p.mediaType === 'pdf') return 'PDF';
+                    if (p.mediaType === 'image') return 'Image';
+                    if (p.mediaType === 'video') return 'Video';
+                    return 'Preview';
+                },
+                _htmlEscape: function(s) {
+                    return String(s == null ? '' : s)
+                        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+                        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+                },
+                /* ── Preview window geometry: large, draggable, resizable ── */
+                initPreviewBox: function() {
+                    var vw = window.innerWidth || 1280, vh = window.innerHeight || 800;
+                    var margin = vw < 640 ? 8 : 24;
+                    var w = Math.max(360, vw - margin * 2);
+                    var h = Math.max(260, vh - margin * 2);
+                    this.previewBox = {
+                        x: Math.max(0, Math.round((vw - w) / 2)),
+                        y: Math.max(0, Math.round((vh - h) / 2)),
+                        w: Math.round(w), h: Math.round(h)
+                    };
+                    this.previewMaximized = false;
+                },
+                previewBoxStyle: function() {
+                    if (this.previewMaximized || !this.previewBox.w || !this.previewBox.h) {
+                        return 'left:0px;top:0px;width:100vw;height:100vh;';
+                    }
+                    var b = this.previewBox;
+                    return 'left:' + b.x + 'px;top:' + b.y + 'px;width:' + b.w + 'px;height:' + b.h + 'px;';
+                },
+                togglePreviewMaximize: function() { this.previewMaximized = !this.previewMaximized; },
+                togglePreviewDark: function() { this.preview.dark = !this.preview.dark; },
+                onPreviewViewportResize: function() {
+                    if (!this.preview.show || this.previewMaximized) return;
+                    var vw = window.innerWidth, vh = window.innerHeight, b = this.previewBox;
+                    b.w = Math.min(b.w, vw); b.h = Math.min(b.h, vh);
+                    b.x = Math.max(0, Math.min(b.x, vw - b.w));
+                    b.y = Math.max(0, Math.min(b.y, vh - b.h));
+                },
+                _endPreviewPointer: function() {
+                    if (this._previewMoveHandler) window.removeEventListener('pointermove', this._previewMoveHandler);
+                    if (this._previewUpHandler) {
+                        window.removeEventListener('pointerup', this._previewUpHandler);
+                        window.removeEventListener('pointercancel', this._previewUpHandler);
+                    }
+                    this._previewMoveHandler = null;
+                    this._previewUpHandler = null;
+                },
+                _beginPreviewPointer: function(move, up) {
+                    this._endPreviewPointer();
+                    var self = this;
+                    this._previewMoveHandler = move;
+                    this._previewUpHandler = function(e) { self._endPreviewPointer(); if (up) up(e); };
+                    window.addEventListener('pointermove', move);
+                    window.addEventListener('pointerup', this._previewUpHandler);
+                    window.addEventListener('pointercancel', this._previewUpHandler);
+                },
+                startPreviewDrag: function(e) {
+                    if (this.previewMaximized || e.button !== 0) return;
+                    if (e.target && e.target.closest && e.target.closest('button, input, select, textarea, a')) return;
+                    e.preventDefault();
+                    var self = this;
+                    var startX = e.clientX, startY = e.clientY;
+                    var start = { x: this.previewBox.x, y: this.previewBox.y, w: this.previewBox.w, h: this.previewBox.h };
+                    this._beginPreviewPointer(function(ev) {
+                        var vw = window.innerWidth, vh = window.innerHeight;
+                        var nx = start.x + (ev.clientX - startX);
+                        var ny = start.y + (ev.clientY - startY);
+                        nx = Math.max(0, Math.min(nx, Math.max(0, vw - start.w)));
+                        ny = Math.max(0, Math.min(ny, Math.max(0, vh - 48)));
+                        self.previewBox.x = Math.round(nx);
+                        self.previewBox.y = Math.round(ny);
+                    });
+                },
+                startPreviewResize: function(e, dir) {
+                    if (this.previewMaximized || e.button !== 0) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    var self = this;
+                    var startX = e.clientX, startY = e.clientY;
+                    var start = { x: this.previewBox.x, y: this.previewBox.y, w: this.previewBox.w, h: this.previewBox.h };
+                    var minW = 360, minH = 260;
+                    this._beginPreviewPointer(function(ev) {
+                        var vw = window.innerWidth, vh = window.innerHeight;
+                        var dx = ev.clientX - startX, dy = ev.clientY - startY;
+                        var x = start.x, y = start.y, w = start.w, h = start.h;
+                        if (dir.indexOf('e') >= 0) {
+                            w = Math.min(Math.max(minW, start.w + dx), Math.max(minW, vw - start.x));
+                        }
+                        if (dir.indexOf('s') >= 0) {
+                            h = Math.min(Math.max(minH, start.h + dy), Math.max(minH, vh - start.y));
+                        }
+                        if (dir.indexOf('w') >= 0) {
+                            var d = Math.max(-start.x, Math.min(dx, start.w - minW));
+                            x = start.x + d;
+                            w = start.w - d;
+                        }
+                        if (dir.indexOf('n') >= 0) {
+                            var dY = Math.max(-start.y, Math.min(dy, start.h - minH));
+                            y = start.y + dY;
+                            h = start.h - dY;
+                        }
+                        self.previewBox.x = Math.round(x);
+                        self.previewBox.y = Math.round(y);
+                        self.previewBox.w = Math.round(w);
+                        self.previewBox.h = Math.round(h);
+                    });
+                },
+                /* ── Native-app style text layout ── */
+                prepareTextPreview: function(text) {
+                    var p = this.preview;
+                    var lines = String(text || '').split('\n');
+                    if (p.mediaType === 'word') {
+                        p.wordLines = lines;
+                    } else if (p.mediaType === 'excel') {
+                        p.sheets = this.parseExcelPreview(text);
+                        p.sheetIndex = 0;
+                        p.selectedRow = 0;
+                        p.selectedCol = 0;
+                        p.sheetHtml = this._buildExcelGrid();
+                        this._updateExcelSelection();
+                    } else {
+                        p.lines = lines;
+                        var html = '';
+                        for (var i = 0; i < lines.length; i++) {
+                            html += '<div class="preview-code-line"><span class="ln">' + (i + 1) +
+                                '</span><span class="lc">' + (lines[i] ? this._htmlEscape(lines[i]) : '&#8203;') +
+                                '</span></div>';
+                        }
+                        p.codeHtml = html;
+                    }
+                },
+                parseExcelPreview: function(text) {
+                    var sheets = [], cur = null;
+                    var src = String(text || '').split('\n');
+                    for (var i = 0; i < src.length; i++) {
+                        var line = src[i];
+                        if (line.indexOf('Sheet: ') === 0) {
+                            cur = { name: line.slice(7).trim() || ('Sheet' + (sheets.length + 1)), rows: [] };
+                            sheets.push(cur);
+                            continue;
+                        }
+                        if (!cur) { cur = { name: 'Sheet1', rows: [] }; sheets.push(cur); }
+                        if (line === '') continue;
+                        cur.rows.push(line.split('\t'));
+                    }
+                    if (!sheets.length) sheets.push({ name: 'Sheet1', rows: [] });
+                    for (var s = 0; s < sheets.length; s++) {
+                        if (!sheets[s].rows.length) sheets[s].rows.push(['']);
+                    }
+                    return sheets;
+                },
+                _colLabel: function(idx) {
+                    var s = '';
+                    idx = idx + 1;
+                    while (idx > 0) {
+                        var rem = (idx - 1) % 26;
+                        s = String.fromCharCode(65 + rem) + s;
+                        idx = Math.floor((idx - 1) / 26);
+                    }
+                    return s;
+                },
+                _buildExcelGrid: function() {
+                    var p = this.preview;
+                    var sheet = p.sheets[p.sheetIndex] || { rows: [] };
+                    var rows = sheet.rows && sheet.rows.length ? sheet.rows : [['']];
+                    var maxCols = 1;
+                    for (var r = 0; r < rows.length; r++) {
+                        if (rows[r] && rows[r].length > maxCols) maxCols = rows[r].length;
+                    }
+                    if (maxCols > 32) maxCols = 32;
+                    var esc = this._htmlEscape.bind(this);
+                    var html = '<table class="xl-grid"><thead><tr><th class="xl-corner"></th>';
+                    for (var c = 0; c < maxCols; c++) {
+                        html += '<th class="xl-colhdr">' + this._colLabel(c) + '</th>';
+                    }
+                    html += '</tr></thead><tbody>';
+                    for (var rr = 0; rr < rows.length; rr++) {
+                        var row = rows[rr] || [];
+                        html += '<tr><th class="xl-rowhdr">' + (rr + 1) + '</th>';
+                        for (var cc = 0; cc < maxCols; cc++) {
+                            var val = row[cc] == null ? '' : String(row[cc]);
+                            var numeric = /^-?(?:\d+\.?\d*|\.\d+)%?$/.test(val.trim());
+                            var cls = 'xl-cell' + (numeric ? ' xl-num' : '') +
+                                (rr === p.selectedRow && cc === p.selectedCol ? ' xl-selected' : '');
+                            html += '<td class="' + cls + '" data-r="' + rr + '" data-c="' + cc + '">' +
+                                esc(val) + '</td>';
+                        }
+                        html += '</tr>';
+                    }
+                    html += '</tbody></table>';
+                    return html;
+                },
+                _updateExcelSelection: function() {
+                    var p = this.preview;
+                    var sheet = p.sheets[p.sheetIndex];
+                    var row = sheet && sheet.rows ? sheet.rows[p.selectedRow] : null;
+                    var val = row && row[p.selectedCol] != null ? String(row[p.selectedCol]) : '';
+                    p.cellRef = this._colLabel(p.selectedCol) + (p.selectedRow + 1);
+                    p.cellValue = val;
+                },
+                selectExcelSheet: function(idx) {
+                    var p = this.preview;
+                    if (idx < 0 || idx >= p.sheets.length) return;
+                    p.sheetIndex = idx;
+                    p.selectedRow = 0;
+                    p.selectedCol = 0;
+                    p.sheetHtml = this._buildExcelGrid();
+                    this._updateExcelSelection();
+                },
+                onExcelCellClick: function(e) {
+                    var cell = e.target && e.target.closest ? e.target.closest('.xl-cell') : null;
+                    if (!cell) return;
+                    var r = parseInt(cell.getAttribute('data-r'), 10);
+                    var c = parseInt(cell.getAttribute('data-c'), 10);
+                    if (isNaN(r) || isNaN(c)) return;
+                    var p = this.preview;
+                    p.selectedRow = r;
+                    p.selectedCol = c;
+                    var prev = e.currentTarget.querySelector('.xl-cell.xl-selected');
+                    if (prev) prev.classList.remove('xl-selected');
+                    cell.classList.add('xl-selected');
+                    this._updateExcelSelection();
+                },
+                adjustPreviewZoom: function(delta) {
+                    this.preview.zoom = Math.max(60, Math.min(200, this.preview.zoom + delta));
+                },
+                copyPreviewText: function() {
+                    var self = this;
+                    var text = this.preview.text || '';
+                    function done() {
+                        self.preview.copied = true;
+                        setTimeout(function() { self.preview.copied = false; }, 1500);
+                    }
+                    if (navigator.clipboard && navigator.clipboard.writeText) {
+                        navigator.clipboard.writeText(text).then(done).catch(function() {});
+                    } else {
+                        try {
+                            var ta = document.createElement('textarea');
+                            ta.value = text; document.body.appendChild(ta); ta.select();
+                            document.execCommand('copy'); document.body.removeChild(ta); done();
+                        } catch (e) {}
+                    }
+                },
                 openPreview: function(f) {
                     var self = this;
                     if (!f) return;
-                    if (!self.isPreviewable(f.mime_type)) { self.downloadFile(f.user_file_id, f.name); return; }
+                    var ptype = self.previewType(f.mime_type, f.name);
+                    if (!ptype) { self.downloadFile(f.user_file_id, f.name); return; }
                     self.closePreview();
-                    self.preview.show = true;
-                    self.preview.name = f.name;
-                    self.preview.mime = f.mime_type || '';
-                    self.preview.size = f.size || 0;
-                    self.preview.fileId = f.user_file_id;
-                    self.preview.kind = self.isImageFile(f.mime_type) ? 'image' : 'video';
-                    self.authFetch('/api/files/' + f.user_file_id + '/raw')
+                    self.preview = {
+                        show: true, url: '', name: f.name, mime: f.mime_type || '',
+                        size: f.size || 0, fileId: f.user_file_id, mediaType: ptype,
+                        kind: '', text: '', status: 'loading', error: '', loading: true,
+                        playable: false, wrap: false, zoom: 100,
+                        dark: document.documentElement.classList.contains('dark'),
+                        wordLines: [], sheets: [], sheetIndex: 0, sheetHtml: '',
+                        cellRef: 'A1', cellValue: '', selectedRow: 0, selectedCol: 0,
+                        lines: [], codeHtml: '', copied: false
+                    };
+                    self._previewUrl = '';
+                    self.initPreviewBox();
+                    self.loadServerPreview(f, 0);
+                },
+                loadServerPreview: function(f, attempt) {
+                    var self = this;
+                    var fid = f.user_file_id;
+                    function isCurrent() {
+                        return self.preview.show && self.preview.fileId === fid;
+                    }
+                    if (!isCurrent()) return;
+                    self.authFetch('/api/files/' + fid + '/preview')
                         .then(function(r) {
-                            if (!r.ok) throw new Error('Preview failed');
+                            if (!r.ok) throw new Error('preview request failed');
+                            return r.json();
+                        })
+                        .then(function(d) {
+                            if (!isCurrent()) return;
+                            if (d.status === 'pending') {
+                                if (attempt < 20) {
+                                    self.preview.status = 'pending';
+                                    self.preview.loading = true;
+                                    setTimeout(function() {
+                                        if (isCurrent()) self.loadServerPreview(f, attempt + 1);
+                                    }, 600);
+                                } else {
+                                    self.fallbackPreview(f, 'Preview is still being generated.');
+                                }
+                                return;
+                            }
+                            if (d.status === 'ready' && d.kind === 'text') {
+                                var text = d.text || '';
+                                if (!text) text = '(no text content)';
+                                self.preview.kind = 'text';
+                                self.preview.text = text;
+                                self.prepareTextPreview(text);
+                                self.preview.status = 'ready';
+                                self.preview.loading = false;
+                                return;
+                            }
+                            if (d.status === 'ready' && d.kind === 'thumbnail' && d.content_url) {
+                                return self.authFetch(d.content_url)
+                                    .then(function(r) {
+                                        if (!r.ok) throw new Error('thumbnail fetch failed');
+                                        return r.blob();
+                                    })
+                                    .then(function(blob) {
+                                        if (!isCurrent()) return;
+                                        self._setPreviewUrl(blob);
+                                        self.preview.kind = 'image';
+                                        self.preview.status = 'ready';
+                                        self.preview.loading = false;
+                                        /* Video thumbnails can be played on demand. */
+                                        self.preview.playable = self.preview.mediaType === 'video';
+                                    });
+                            }
+                            self.fallbackPreview(f, d.error || 'Preview is not available.');
+                        })
+                        .catch(function() {
+                            if (isCurrent()) self.fallbackPreview(f, 'Preview failed to load.');
+                        });
+                },
+                fallbackPreview: function(f, reason) {
+                    var self = this;
+                    var fid = f.user_file_id;
+                    var ptype = self.preview.mediaType;
+                    if (ptype !== 'image' && ptype !== 'video') {
+                        self.preview.kind = 'none';
+                        self.preview.loading = false;
+                        self.preview.error = reason || 'Preview is not available.';
+                        return;
+                    }
+                    /* Images/videos can still be rendered by the browser directly
+                       from the raw endpoint when server-side generation is not ready. */
+                    self.authFetch('/api/files/' + fid + '/raw')
+                        .then(function(r) {
+                            if (!r.ok) throw new Error('raw preview failed');
                             return r.blob();
                         })
                         .then(function(blob) {
-                            self._previewUrl = URL.createObjectURL(blob);
-                            self.preview.url = self._previewUrl;
+                            if (!self.preview.show || self.preview.fileId !== fid) return;
+                            self._setPreviewUrl(blob);
+                            self.preview.kind = ptype === 'video' ? 'video' : 'image';
+                            self.preview.playable = false;
+                            self.preview.status = 'ready';
+                            self.preview.loading = false;
                         })
-                        .catch(function() { self.closePreview(); alert('Preview failed'); });
+                        .catch(function() {
+                            if (!self.preview.show || self.preview.fileId !== fid) return;
+                            self.preview.kind = 'none';
+                            self.preview.loading = false;
+                            self.preview.error = reason || 'Preview is not available.';
+                        });
+                },
+                _setPreviewUrl: function(blob) {
+                    if (this._previewUrl) { URL.revokeObjectURL(this._previewUrl); this._previewUrl = ''; }
+                    this._previewUrl = URL.createObjectURL(blob);
+                    this.preview.url = this._previewUrl;
+                },
+                playVideo: function() {
+                    var self = this;
+                    var fid = self.preview.fileId;
+                    if (!fid) return;
+                    self.authFetch('/api/files/' + fid + '/raw')
+                        .then(function(r) {
+                            if (!r.ok) throw new Error('video fetch failed');
+                            return r.blob();
+                        })
+                        .then(function(blob) {
+                            if (!self.preview.show || self.preview.fileId !== fid) return;
+                            self._setPreviewUrl(blob);
+                            self.preview.kind = 'video';
+                            self.preview.playable = false;
+                        })
+                        .catch(function() { alert('Unable to load video'); });
                 },
                 closePreview: function() {
+                    this._endPreviewPointer();
                     if (this._previewUrl) { URL.revokeObjectURL(this._previewUrl); this._previewUrl = ''; }
-                    this.preview = { show: false, url: '', name: '', mime: '', size: 0, fileId: null, kind: '' };
+                    this.preview = {
+                        show: false, url: '', name: '', mime: '', size: 0, fileId: null,
+                        mediaType: '', kind: '', text: '', status: '', error: '', loading: false,
+                        playable: false, wrap: false, zoom: 100, dark: false,
+                        wordLines: [], sheets: [], sheetIndex: 0, sheetHtml: '',
+                        cellRef: 'A1', cellValue: '', selectedRow: 0, selectedCol: 0,
+                        lines: [], codeHtml: '', copied: false
+                    };
+                    this.previewMaximized = false;
                 },
                 /* ── Download / Delete ── */
                 downloadFile: function(userFileId, fileName) {
@@ -2208,7 +2872,7 @@
                 <!-- File context menu -->
                 <template x-if="ctxMenu.type === 'file'">
                     <div>
-                        <button x-show="isPreviewable(ctxMenu.item.mime_type)" x-on:click="ctxView()"
+                        <button x-show="isPreviewable(ctxMenu.item.mime_type, ctxMenu.item.name)" x-on:click="ctxView()"
                             :class="currentBucket() && !currentBucket().can_download ? 'opacity-40 pointer-events-none' : ''"
                             class="w-full flex items-center gap-3 px-3 py-2 text-sm text-gray-700 hover:bg-gray-50 transition">
                             <svg class="w-4 h-4 text-gray-400" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"/></svg>
@@ -2312,18 +2976,29 @@
             <!-- ═══ Modals ═══ -->
 
             <!-- Create Folder Modal -->
-            <div x-show="showCreateFolder" x-cloak class="fixed inset-0 bg-black/40 flex items-center justify-center z-50" style="display:none;"
+            <div x-show="showCreateFolder" x-cloak class="fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4" style="display:none;"
                 x-on:keydown.escape.window="showCreateFolder = false">
-                <div class="bg-white rounded-xl shadow-xl p-6 w-full max-w-sm mx-4" x-on:click.away="showCreateFolder = false">
-                    <h3 class="text-lg font-semibold text-gray-900 mb-4">New Folder</h3>
-                    <input type="text" x-model="newFolderName" placeholder="Folder name"
-                        x-on:keydown.enter="createFolder()"
-                        class="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 mb-2">
-                    <p x-show="createFolderError" x-cloak x-text="createFolderError"
-                        class="text-xs text-red-600 bg-red-50 border border-red-200 rounded-md px-2.5 py-1.5 mb-3" style="display:none;"></p>
-                    <div class="flex justify-end gap-2">
-                        <button x-on:click="showCreateFolder = false" class="px-3 py-2 text-sm text-gray-600 hover:text-gray-800">Cancel</button>
-                        <button x-on:click="createFolder()" class="px-4 py-2 text-sm bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 font-medium">Create</button>
+                <div class="bg-white rounded-2xl shadow-2xl w-full max-w-sm mx-4 overflow-hidden" x-on:click.away="showCreateFolder = false">
+                    <div class="px-6 pt-5 pb-4 border-b border-gray-100 flex items-start gap-3">
+                        <div class="w-9 h-9 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
+                            <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"/><path stroke-linecap="round" d="M12 11v4M10 13h4"/></svg>
+                        </div>
+                        <div class="min-w-0">
+                            <h3 class="text-base font-semibold text-gray-900">New Folder</h3>
+                            <p class="text-xs text-gray-400 mt-0.5">Create a folder in the current location</p>
+                        </div>
+                    </div>
+                    <div class="px-6 py-4">
+                        <label class="block text-xs font-medium text-gray-600 mb-1.5">Folder name</label>
+                        <input type="text" x-model="newFolderName" placeholder="Folder name" autofocus
+                            x-on:keydown.enter="createFolder()"
+                            class="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-indigo-500 focus:ring-1 focus:ring-indigo-400 outline-none transition">
+                        <p x-show="createFolderError" x-cloak x-text="createFolderError"
+                            class="text-xs text-red-600 bg-red-50 border border-red-200 rounded-md px-2.5 py-1.5 mt-2" style="display:none;"></p>
+                    </div>
+                    <div class="px-6 py-3.5 border-t border-gray-100 bg-gray-50 flex justify-end gap-2">
+                        <button x-on:click="showCreateFolder = false" class="px-4 py-2 text-sm font-medium text-gray-600 hover:text-gray-800 hover:bg-gray-100 rounded-lg transition">Cancel</button>
+                        <button x-on:click="createFolder()" class="px-4 py-2 text-sm bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 font-medium transition">Create</button>
                     </div>
                 </div>
             </div>
@@ -2420,68 +3095,191 @@
                 class="fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4" style="display:none;"
                 x-on:keydown.escape.window="duplicateDialog.show && duplicateDialog.entry && ignoreFile(duplicateDialog.entry)"
                 x-on:click.away="duplicateDialog.show && duplicateDialog.entry && ignoreFile(duplicateDialog.entry)">
-                <div class="bg-white rounded-2xl shadow-2xl w-full max-w-md p-6">
-                    <div class="flex items-start gap-4">
-                        <div class="flex items-center justify-center w-11 h-11 rounded-full bg-amber-100 shrink-0">
-                            <svg class="w-6 h-6 text-amber-500" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/></svg>
+                <div class="bg-white rounded-2xl shadow-2xl w-full max-w-md mx-4 overflow-hidden">
+                    <div class="p-6">
+                        <div class="flex items-start gap-4">
+                            <div class="flex items-center justify-center w-11 h-11 rounded-full bg-amber-100 shrink-0">
+                                <svg class="w-6 h-6 text-amber-500" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/></svg>
+                            </div>
+                            <div class="min-w-0 flex-1">
+                                <h3 class="text-lg font-semibold text-gray-900">File already exists</h3>
+                                <p class="text-sm text-gray-500 mt-1 break-words">
+                                    There is already a file named "<span class="font-medium text-gray-700" x-text="duplicateDialog.entry ? duplicateDialog.entry.name : ''"></span>" in this folder. Keep both by saving this upload under a new name, or replace the existing file.
+                                </p>
+                            </div>
                         </div>
-                        <div class="min-w-0 flex-1">
-                            <h3 class="text-lg font-semibold text-gray-900">File already exists</h3>
-                            <p class="text-sm text-gray-500 mt-1 break-words">
-                                There is already a file named "<span class="font-medium text-gray-700" x-text="duplicateDialog.entry ? duplicateDialog.entry.name : ''"></span>" in this folder. Keep both by saving this upload under a new name, or replace the existing file.
-                            </p>
+                        <div class="mt-4">
+                            <label class="block text-xs font-medium text-gray-600 mb-1.5">Keep both — save the new file as</label>
+                            <input type="text" x-model="duplicateDialog.name"
+                                x-on:keydown.enter.prevent="renameFile(duplicateDialog.entry)"
+                                class="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm font-mono focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 outline-none transition">
+                            <p class="text-xs text-gray-400 mt-1.5">The existing file stays untouched.</p>
                         </div>
                     </div>
-                    <div class="mt-4">
-                        <label class="block text-xs font-medium text-gray-600 mb-1">Keep both — save the new file as</label>
-                        <input type="text" x-model="duplicateDialog.name"
-                            x-on:keydown.enter.prevent="renameFile(duplicateDialog.entry)"
-                            class="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm font-mono focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500">
-                        <p class="text-xs text-gray-400 mt-1">The existing file stays untouched.</p>
-                    </div>
-                    <div class="flex justify-end gap-2 mt-6">
+                    <div class="px-6 py-3.5 bg-gray-50 border-t border-gray-100 flex justify-end gap-2">
                         <button x-on:click="ignoreFile(duplicateDialog.entry)"
-                            class="px-4 py-2 text-sm font-medium rounded-lg border border-gray-300 text-gray-700 hover:bg-gray-50 transition">Ignore</button>
+                            class="px-4 py-2 text-sm font-medium rounded-lg border border-gray-300 text-gray-700 hover:bg-gray-100 transition">Ignore</button>
                         <button x-on:click="renameFile(duplicateDialog.entry)"
-                            class="px-4 py-2 text-sm font-medium rounded-lg border border-gray-300 text-gray-700 hover:bg-gray-50 transition">Keep both</button>
+                            class="px-4 py-2 text-sm font-medium rounded-lg border border-gray-300 text-gray-700 hover:bg-gray-100 transition">Keep both</button>
                         <button x-on:click="replaceFile(duplicateDialog.entry)"
                             class="px-4 py-2 text-sm font-medium rounded-lg bg-amber-500 text-white hover:bg-amber-600 transition">Replace</button>
                     </div>
                 </div>
             </div>
 
-            <!-- Image Preview Modal -->
-            <div x-show="preview.show" x-cloak class="fixed inset-0 z-50 flex items-center justify-center p-4"
+            <!-- File Preview Window -->
+            <div x-show="preview.show" x-cloak class="fixed inset-0 z-50" style="display:none;"
                 x-on:keydown.escape.window="closePreview()"
-                x-on:click.self="closePreview()" style="display:none;">
+                x-on:resize.window="onPreviewViewportResize()">
                 <div class="fixed inset-0 bg-black/60" x-on:click="closePreview()"></div>
-                <div class="relative bg-white rounded-2xl shadow-2xl max-w-4xl w-full max-h-[90vh] flex flex-col">
-                    <div class="flex items-center justify-between px-5 py-3 border-b border-gray-100">
-                        <div class="min-w-0 flex-1 mr-3">
+                <div class="preview-window" :class="(previewMaximized ? 'preview-maximized ' : '') + (preview.dark ? 'preview-dark' : '')"
+                    :style="previewBoxStyle()">
+
+                    <!-- Title bar (drag to move, double-click to maximize) -->
+                    <div class="preview-titlebar"
+                        x-on:mousedown="startPreviewDrag($event)"
+                        x-on:dblclick="if (!$event.target.closest('button')) togglePreviewMaximize()">
+                        <div class="flex items-center gap-2 min-w-0 flex-1">
+                            <span class="preview-type-badge" x-text="previewTypeLabel()"></span>
                             <p class="text-sm font-semibold text-gray-900 truncate" x-text="preview.name"></p>
-                            <p class="text-xs text-gray-400 truncate" x-text="preview.mime"></p>
+                            <span class="text-xs text-gray-400 shrink-0" x-text="fmtBytes(preview.size)"></span>
                         </div>
                         <div class="flex items-center gap-1 shrink-0">
-                            <button x-on:click="downloadFile(previewFileId, preview.name)"
+                            <button type="button" x-on:click="togglePreviewDark()"
+                                class="preview-theme-switch" :class="preview.dark ? 'is-dark' : ''"
+                                :title="preview.dark ? 'Switch preview to light mode' : 'Switch preview to dark mode'"
+                                :aria-label="preview.dark ? 'Switch preview to light mode' : 'Switch preview to dark mode'">
+                                <span class="knob">
+                                    <svg x-show="!preview.dark" class="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path stroke-linecap="round" d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+                                    <svg x-show="preview.dark" class="w-3 h-3" fill="currentColor" viewBox="0 0 24 24"><path d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z"/></svg>
+                                </span>
+                            </button>
+                            <button type="button" x-on:click="downloadFile(preview.fileId, preview.name)"
                                 class="p-2 rounded text-gray-400 hover:text-indigo-600 hover:bg-gray-100 transition" title="Download">
                                 <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/></svg>
                             </button>
-                            <button x-on:click="closePreview()" class="p-2 rounded text-gray-400 hover:text-gray-600 hover:bg-gray-100 transition" title="Close">
+                            <button type="button" x-on:click="togglePreviewMaximize()"
+                                class="p-2 rounded text-gray-400 hover:text-gray-700 hover:bg-gray-100 transition"
+                                :title="previewMaximized ? 'Restore' : 'Maximize'">
+                                <svg x-show="!previewMaximized" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4h16v16H4z"/></svg>
+                                <svg x-show="previewMaximized" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 8h12v12H8zM16 8V4H4v12h4"/></svg>
+                            </button>
+                            <button type="button" x-on:click="closePreview()" class="p-2 rounded text-gray-400 hover:text-gray-600 hover:bg-gray-100 transition" title="Close">
                                 <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
                             </button>
                         </div>
                     </div>
-                    <div class="flex-1 overflow-auto bg-gray-100 flex items-center justify-center p-4">
-                        <img x-show="preview.kind === 'image' && preview.url" :src="preview.url" :alt="preview.name"
-                            class="max-w-full max-h-[75vh] rounded-lg object-contain shadow-lg">
-                        <video x-show="preview.kind === 'video' && preview.url" :src="preview.url"
-                            class="max-w-full max-h-[75vh] rounded-lg shadow-lg bg-black" controls autoplay playsinline></video>
-                        <template x-if="!preview.url">
-                            <div class="flex items-center gap-2 text-gray-400 text-sm py-10">
+
+                    <div class="flex-1 min-h-0 relative bg-white">
+                        <!-- Loading / pending -->
+                        <div x-show="preview.loading" class="absolute inset-0 flex items-center justify-center bg-white z-20">
+                            <div class="flex items-center gap-2 text-gray-500 text-sm">
                                 <svg class="w-4 h-4 animate-spin" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
-                                Loading preview...
+                                <span x-text="preview.status === 'pending' ? 'Generating preview...' : 'Loading preview...'"></span>
                             </div>
-                        </template>
+                        </div>
+
+                        <!-- Unavailable -->
+                        <div x-show="!preview.loading && preview.kind === 'none'" class="absolute inset-0 flex items-center justify-center bg-white z-20 p-6">
+                            <div class="text-center max-w-md">
+                                <p class="text-sm text-gray-600 mb-1" x-text="preview.error || 'Preview is not available.'"></p>
+                                <p class="text-xs text-gray-400 mb-4">You can still download the file to view it in your desktop app.</p>
+                                <button x-on:click="downloadFile(preview.fileId, preview.name)"
+                                    class="px-4 py-2 text-sm font-medium rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition">Download</button>
+                            </div>
+                        </div>
+
+                        <!-- Image / video / PDF thumbnail -->
+                        <div x-show="!preview.loading && (preview.kind === 'image' || preview.kind === 'video') && preview.url"
+                            class="absolute inset-0 bg-neutral-900 flex items-center justify-center overflow-hidden">
+                            <div x-show="preview.kind === 'image'" class="relative inline-flex max-w-full max-h-full p-2">
+                                <img :src="preview.url" :alt="preview.name"
+                                    class="max-w-full max-h-full object-contain rounded shadow-lg select-none">
+                                <button x-show="preview.playable" x-on:click="playVideo()"
+                                    class="absolute inset-0 m-2 flex items-center justify-center bg-black/20 rounded hover:bg-black/30 transition" title="Play video">
+                                    <span class="w-16 h-16 rounded-full bg-white/90 flex items-center justify-center shadow-xl">
+                                        <svg class="w-8 h-8 text-indigo-600 ml-1" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+                                    </span>
+                                </button>
+                            </div>
+                            <video x-show="preview.kind === 'video'" :src="preview.url"
+                                class="max-w-full max-h-full bg-black" controls autoplay playsinline></video>
+                            <div x-show="preview.mediaType === 'pdf'"
+                                class="absolute bottom-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-full bg-black/70 text-white text-xs whitespace-nowrap">
+                                First-page preview · download to open the full PDF
+                            </div>
+                        </div>
+
+                        <!-- Word document view -->
+                        <div x-show="!preview.loading && preview.kind === 'text' && preview.mediaType === 'word'"
+                            class="absolute inset-0 flex flex-col">
+                            <div class="preview-toolbar">
+                                <span class="font-medium text-gray-700">Document</span>
+                                <span class="text-gray-400" x-text="preview.wordLines.length + ' lines'"></span>
+                                <div class="ml-auto flex items-center gap-1">
+                                    <button class="preview-toolbtn" x-on:click="adjustPreviewZoom(-10)" title="Zoom out">−</button>
+                                    <span class="w-12 text-center tabular-nums" x-text="preview.zoom + '%'"></span>
+                                    <button class="preview-toolbtn" x-on:click="adjustPreviewZoom(10)" title="Zoom in">+</button>
+                                </div>
+                            </div>
+                            <div class="flex-1 min-h-0 overflow-auto preview-doc-canvas">
+                                <div class="preview-page" :style="'zoom:' + (preview.zoom / 100)">
+                                    <template x-for="(line, idx) in preview.wordLines" :key="'word' + idx">
+                                        <p :class="line ? '' : 'preview-doc-empty'" x-text="line"></p>
+                                    </template>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Excel spreadsheet view -->
+                        <div x-show="!preview.loading && preview.kind === 'text' && preview.mediaType === 'excel'"
+                            class="absolute inset-0 flex flex-col preview-excel">
+                            <div class="preview-toolbar">
+                                <span class="px-2 py-0.5 border border-gray-300 rounded text-xs font-mono bg-white min-w-[54px] text-center text-gray-800" x-text="preview.cellRef"></span>
+                                <span class="text-gray-400 italic font-serif">fx</span>
+                                <span class="flex-1 min-w-0 truncate font-mono text-xs text-gray-700" x-text="preview.cellValue"></span>
+                            </div>
+                            <div class="flex-1 min-h-0 overflow-auto preview-excel" x-on:click="onExcelCellClick($event)" x-html="preview.sheetHtml"></div>
+                            <div class="xl-sheet-tabs">
+                                <template x-for="(s, idx) in preview.sheets" :key="'sheet' + idx">
+                                    <button class="xl-sheet-tab" :class="preview.sheetIndex === idx ? 'xl-sheet-active' : ''"
+                                        x-on:click="selectExcelSheet(idx)" x-text="s.name"></button>
+                                </template>
+                            </div>
+                        </div>
+
+                        <!-- Text / code editor view -->
+                        <div x-show="!preview.loading && preview.kind === 'text' && preview.mediaType !== 'word' && preview.mediaType !== 'excel'"
+                            class="absolute inset-0 flex flex-col preview-editor">
+                            <div class="preview-toolbar preview-editor-toolbar">
+                                <span x-text="preview.lines.length + (preview.lines.length === 1 ? ' line' : ' lines')"></span>
+                                <span x-text="preview.text.length + ' chars'"></span>
+                                <div class="ml-auto flex items-center gap-1">
+                                    <button class="preview-toolbtn" x-on:click="preview.wrap = !preview.wrap"
+                                        x-text="preview.wrap ? 'No wrap' : 'Wrap'"></button>
+                                    <button class="preview-toolbtn" x-on:click="copyPreviewText()"
+                                        x-text="preview.copied ? 'Copied!' : 'Copy'"></button>
+                                </div>
+                            </div>
+                            <div class="flex-1 min-h-0 overflow-auto preview-code-scroll"
+                                :class="preview.wrap ? 'preview-code-wrap' : ''">
+                                <div class="preview-code-inner" x-html="preview.codeHtml"></div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Edge and corner resize handles -->
+                    <div x-show="!previewMaximized" class="absolute inset-0 pointer-events-none">
+                        <div class="preview-resize-handle pointer-events-auto" style="top:0;left:10px;right:10px;height:4px;cursor:ns-resize;" x-on:mousedown.stop.prevent="startPreviewResize($event,'n')"></div>
+                        <div class="preview-resize-handle pointer-events-auto" style="bottom:0;left:10px;right:10px;height:4px;cursor:ns-resize;" x-on:mousedown.stop.prevent="startPreviewResize($event,'s')"></div>
+                        <div class="preview-resize-handle pointer-events-auto" style="left:0;top:10px;bottom:10px;width:4px;cursor:ew-resize;" x-on:mousedown.stop.prevent="startPreviewResize($event,'w')"></div>
+                        <div class="preview-resize-handle pointer-events-auto" style="right:0;top:10px;bottom:10px;width:4px;cursor:ew-resize;" x-on:mousedown.stop.prevent="startPreviewResize($event,'e')"></div>
+                        <div class="preview-resize-handle pointer-events-auto" style="left:0;top:0;width:12px;height:12px;cursor:nwse-resize;" x-on:mousedown.stop.prevent="startPreviewResize($event,'nw')"></div>
+                        <div class="preview-resize-handle pointer-events-auto" style="right:0;top:0;width:12px;height:12px;cursor:nesw-resize;" x-on:mousedown.stop.prevent="startPreviewResize($event,'ne')"></div>
+                        <div class="preview-resize-handle pointer-events-auto" style="left:0;bottom:0;width:12px;height:12px;cursor:nesw-resize;" x-on:mousedown.stop.prevent="startPreviewResize($event,'sw')"></div>
+                        <div class="preview-resize-handle pointer-events-auto"
+                            style="right:0;bottom:0;width:16px;height:16px;cursor:nwse-resize;background:linear-gradient(135deg, transparent 0 50%, rgba(107,114,128,.35) 50% 56%, transparent 56% 64%, rgba(107,114,128,.35) 64% 70%, transparent 70% 78%, rgba(107,114,128,.35) 78% 84%, transparent 84%);"
+                            x-on:mousedown.stop.prevent="startPreviewResize($event,'se')"></div>
                     </div>
                 </div>
             </div>
@@ -2489,10 +3287,10 @@
             <!-- Share Modal -->
             <div x-show="showShareModal" x-cloak class="fixed inset-0 bg-black/50 flex items-start justify-center pt-[10vh] z-[60] overflow-y-auto" style="display:none;"
                 x-on:keydown.escape.window="showShareModal = false">
-                <div class="bg-white rounded-2xl shadow-2xl w-full max-w-lg mx-4 mb-10" x-on:click.away="showShareModal = false" x-transition:enter="transition ease-out duration-200" x-transition:enter-start="opacity-0 scale-95" x-transition:enter-end="opacity-100 scale-100">
+                <div class="bg-white rounded-2xl shadow-2xl w-full max-w-lg mx-4 mb-10 overflow-hidden" x-on:click.away="showShareModal = false" x-transition:enter="transition ease-out duration-200" x-transition:enter-start="opacity-0 scale-95" x-transition:enter-end="opacity-100 scale-100">
 
                     <!-- Header -->
-                    <div class="flex items-center justify-between px-6 pt-5 pb-2">
+                    <div class="flex items-center justify-between px-6 py-4 border-b border-gray-100">
                         <h3 class="text-lg font-semibold text-gray-900">Share</h3>
                         <button x-on:click="showShareModal = false" class="p-1.5 rounded-full hover:bg-gray-100 text-gray-400 hover:text-gray-600 transition">
                             <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>
@@ -2500,7 +3298,7 @@
                     </div>
 
                     <!-- Item name -->
-                    <div class="px-6 pb-3">
+                    <div class="px-6 pt-4 pb-3">
                         <div class="flex items-center gap-2 text-sm text-gray-500">
                             <svg x-show="shareItemType === 'folder'" class="w-4 h-4 text-amber-500 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/></svg>
                             <svg x-show="shareItemType === 'file'" class="w-4 h-4 text-gray-400 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z"/></svg>
@@ -2509,11 +3307,8 @@
                         <p x-show="shareItemType === 'folder'" class="text-xs text-amber-600 mt-1 ml-6">All contents inside this folder will be shared</p>
                     </div>
 
-                    <!-- Divider -->
-                    <div class="border-t border-gray-100 mx-6"></div>
-
                     <!-- Add people input -->
-                    <div class="px-6 pt-4 pb-2">
+                    <div class="px-6 pt-2 pb-2">
                         <label class="block text-xs font-medium text-gray-500 uppercase tracking-wide mb-2">Add people</label>
                         <div class="relative">
                             <div class="flex flex-wrap items-center gap-1.5 p-2 border border-gray-200 rounded-xl bg-white focus-within:border-indigo-400 focus-within:ring-1 focus-within:ring-indigo-400 transition min-h-[44px] cursor-text"
@@ -2596,7 +3391,7 @@
                     </div>
 
                     <!-- Footer -->
-                    <div class="flex items-center justify-end gap-2 px-6 py-4 border-t border-gray-100 mt-2">
+                    <div class="flex items-center justify-end gap-2 px-6 py-3.5 border-t border-gray-100 bg-gray-50">
                         <button x-on:click="showShareModal = false"
                             class="px-4 py-2 text-sm font-medium text-gray-600 hover:text-gray-800 hover:bg-gray-100 rounded-lg transition">
                             Done

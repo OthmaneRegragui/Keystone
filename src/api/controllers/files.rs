@@ -6,11 +6,12 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use crate::error::{AppError, AppResult};
-use crate::models::{File, SharedItemType, StorageObject, UserFile};
+use crate::models::{File, PreviewKind, PreviewStatus, SharedItemType, StorageObject, UserFile};
 use crate::db::rows::{CreateStorageObjectData, FileRecord, FolderRecord, UserFileRecord};
 use crate::db::repos::{
     buckets::AccessibleBucket, BotRepository, BucketRepository, FileRepository,
-    FolderRepository, ShareRepository, StorageObjectRepository, UserFileRepository, UserRepository,
+    FolderRepository, PreviewRepository, ShareRepository, StorageObjectRepository,
+    UserFileRepository, UserRepository,
 };
 use crate::utils::hashing::blake3::hash_bytes;
 use crate::utils::names::validate_component_name;
@@ -1824,6 +1825,146 @@ pub async fn raw_file(
     Path(id): Path<Uuid>,
 ) -> Result<Response<Body>, AppError> {
     serve_file(&state, &auth_user, id, "inline").await
+}
+
+/// Resolve a file for the read-only preview endpoints. Mirrors the read gate
+/// in `serve_file`: `files:read`, download capability, bot path rules and the
+/// bucket's `can_download` permission.
+async fn load_previewable_file(
+    state: &AppState,
+    auth_user: &AuthUser,
+    id: Uuid,
+) -> AppResult<UserFile> {
+    auth_user.require_scope("files:read")?;
+    auth_user.require_bot_capability(BotCapability::Download)?;
+
+    let user_file = UserFileRepository::find_by_user_and_id(state.db.pool(), auth_user.user_id, id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("file not found".into()))?;
+
+    require_bot_file_access(state, auth_user, &user_file).await?;
+
+    if let Some(ref bucket_name) = user_file.bucket_name {
+        let accessible = accessible_buckets(state, auth_user.user_id).await?;
+        if !can_download_on(&accessible, bucket_name) {
+            return Err(AppError::Forbidden(format!(
+                "download not permitted for bucket '{}'",
+                bucket_name
+            )));
+        }
+    }
+    Ok(user_file)
+}
+
+/// Metadata for a file's background-generated preview. Text previews are
+/// returned inline; thumbnail previews expose a `content_url` for
+/// [`get_file_preview_content`].
+pub async fn get_file_preview(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthUser,
+    Path(id): Path<Uuid>,
+) -> AppResult<Json<FilePreviewDto>> {
+    let user_file = load_previewable_file(&state, &auth_user, id).await?;
+    let preview =
+        PreviewRepository::find_by_file_id(state.db.pool(), user_file.file_id).await?;
+
+    let dto = match preview {
+        Some(p) if p.status == PreviewStatus::Ready => match p.kind {
+            PreviewKind::Text => {
+                let text = p.text().unwrap_or_default();
+                FilePreviewDto {
+                    status: "ready".to_string(),
+                    kind: "text".to_string(),
+                    mime_type: p.mime_type,
+                    text: Some(text),
+                    content_url: None,
+                    error: None,
+                }
+            }
+            PreviewKind::Thumbnail => FilePreviewDto {
+                status: "ready".to_string(),
+                kind: "thumbnail".to_string(),
+                mime_type: p.mime_type,
+                text: None,
+                content_url: Some(format!("/api/files/{}/preview/content", user_file.id)),
+                error: None,
+            },
+        },
+        Some(p) => FilePreviewDto {
+            status: p.status.as_str().to_string(),
+            kind: p.kind.as_str().to_string(),
+            mime_type: p.mime_type,
+            text: None,
+            content_url: None,
+            error: p.error,
+        },
+        None => {
+            // The worker has not reached this file yet; report the preview
+            // kind it will produce so the UI knows what is coming.
+            let kind = crate::utils::preview::classify(
+                user_file.mime_type.as_deref(),
+                &user_file.original_name,
+            )
+            .map(|target| target.kind().as_str())
+            .unwrap_or("thumbnail");
+            FilePreviewDto {
+                status: "pending".to_string(),
+                kind: kind.to_string(),
+                mime_type: None,
+                text: None,
+                content_url: None,
+                error: None,
+            }
+        }
+    };
+
+    Ok(Json(dto))
+}
+
+/// Serve the stored thumbnail/content bytes for a ready preview.
+pub async fn get_file_preview_content(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthUser,
+    Path(id): Path<Uuid>,
+) -> Result<Response<Body>, AppError> {
+    let user_file = load_previewable_file(&state, &auth_user, id).await?;
+    let preview = PreviewRepository::find_by_file_id(state.db.pool(), user_file.file_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("preview not available".into()))?;
+
+    if preview.status != PreviewStatus::Ready {
+        return Err(AppError::NotFound("preview not ready".into()));
+    }
+    let data = preview
+        .content
+        .ok_or_else(|| AppError::NotFound("preview has no content".into()))?;
+
+    // Restrict the content type to the safe types the worker produces, so a
+    // corrupted row can never turn into an active-content response.
+    let content_type: &'static str = match preview.mime_type.as_deref() {
+        Some("image/jpeg") => "image/jpeg",
+        Some("image/png") => "image/png",
+        Some("text/plain") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    };
+
+    let mut headers = HeaderMap::new();
+    headers.insert("content-type", HeaderValue::from_static(content_type));
+    headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        "content-security-policy",
+        HeaderValue::from_static("sandbox; default-src 'none'"),
+    );
+    headers.insert(
+        "cache-control",
+        HeaderValue::from_static("private, max-age=300"),
+    );
+    headers.insert("content-length", data.len().into());
+
+    Ok((StatusCode::OK, headers, axum::body::Bytes::from(data)).into_response())
 }
 
 /// Delete a file reference for the current user.

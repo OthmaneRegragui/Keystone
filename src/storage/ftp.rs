@@ -658,6 +658,10 @@ impl StorageBackend for FtpBackend {
         Ok(local_deleted || remote_deleted)
     }
 
+    fn local_path(&self, key: &str) -> Option<std::path::PathBuf> {
+        self.local.local_path(key)
+    }
+
     async fn exists(&self, key: &str) -> AppResult<bool> {
         if self.local.exists(key).await? {
             return Ok(true);

@@ -59,6 +59,15 @@ pub trait StorageBackend: Send + Sync {
         Ok(())
     }
 
+    /// Best-effort local filesystem path for a stored blob, when the backend
+    /// keeps the bytes on local disk. Preview generation uses this to hand
+    /// large files (videos, PDFs) directly to external tools without loading
+    /// them into memory. `None` means the caller must read through `get`.
+    fn local_path(&self, key: &str) -> Option<std::path::PathBuf> {
+        let _ = key;
+        None
+    }
+
     /// List the *remote* copy of several backend-relative directories at once.
     ///
     /// Backends that keep a separate remote copy (FTP/FTPS) answer with one

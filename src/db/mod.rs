@@ -5,7 +5,8 @@ pub mod repos;
 pub use pool::{run_migrations, Database};
 pub use repos::{
     AdminSettingRepository, ApiKeyRepository, AuditLogRepository, BucketRepository,
-    FileRepository, GroupRepository, MirrorJobRepository, ShareRepository,
+    FileRepository, GroupRepository, MirrorJobRepository, PreviewRepository,
+    ShareRepository,
     StorageObjectRepository, StoragePathRepository, UserRepository, UserFileRepository,
 };
 

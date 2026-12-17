@@ -136,6 +136,10 @@ impl StorageBackend for LocalFsBackend {
         }
     }
 
+    fn local_path(&self, key: &str) -> Option<PathBuf> {
+        self.resolve(key).ok()
+    }
+
     async fn remove_empty_dirs(&self, dir_key: &str) -> AppResult<()> {
         if dir_key.is_empty() {
             return Ok(());

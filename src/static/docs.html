@@ -207,10 +207,13 @@
                     <h3 class="text-lg font-bold text-gray-900 mb-3">File Preview</h3>
                     <div class="bg-white rounded-xl shadow-sm border border-gray-200 p-6 space-y-4 text-sm text-gray-600 leading-relaxed">
                         <ul class="list-disc pl-5 space-y-1">
-                            <li>Double-click an image or video file (list or grid view), or use right-click → <span class="font-medium text-gray-900">View</span>, to open an inline preview.</li>
-                            <li>Images render in a modal; videos play with an inline player. A download button is available in the preview header.</li>
-                            <li>The UI loads previews through the <code>/api/files/:id/raw</code> endpoint (same access rules as download), so no separate permission is needed.</li>
-                            <li>Non-media files still download on double-click.</li>
+                            <li>Double-click a previewable file (list or grid view), or use right-click → <span class="font-medium text-gray-900">View</span>, to open the read-only preview window.</li>
+                            <li>A background worker generates previews on upload without modifying the original file: image, video and PDF thumbnails (via <code>ffmpeg</code> / <code>pdftoppm</code>), plus text excerpts for plain text, code, Markdown, Word (<code>.docx</code>) and Excel (<code>.xlsx</code>) documents.</li>
+                            <li>The preview opens as a large floating window that can be dragged, resized from any edge or corner, and maximized. Thumbnails render in an image/video viewer; videos can stream the original.</li>
+                            <li>Word documents render as a paper page with zoom controls, Excel workbooks render as a spreadsheet grid with sheet tabs, cell selection and a formula bar, and text/code files render in an editor view with line numbers, wrap toggle and copy.</li>
+                            <li>The preview window defaults to the app's light/dark theme and has its own sun/moon switch in the title bar to view Word, Excel and text previews in either mode.</li>
+                            <li>The UI loads previews through <code>/api/files/:id/preview</code> and <code>/api/files/:id/preview/content</code> (same access rules as download), so no separate permission is needed.</li>
+                            <li>While a preview is still generating the window shows a loading state; unsupported or failed previews offer a download instead. Non-previewable files download on double-click.</li>
                         </ul>
                     </div>
                 </section>

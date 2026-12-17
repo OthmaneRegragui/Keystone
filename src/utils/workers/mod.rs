@@ -4,6 +4,7 @@ pub mod gc;
 pub mod integrity;
 pub mod metrics;
 pub mod mirror;
+pub mod preview;
 pub mod refcount;
 pub mod scheduler;
 pub mod stats;

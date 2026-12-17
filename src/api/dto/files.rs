@@ -52,6 +52,26 @@ pub fn file_dto_from_user_file(user_file: &UserFile, file: &File) -> FileDto {
     }
 }
 
+/// Server-generated preview metadata for a file.
+///
+/// Thumbnails are fetched separately from `content_url` (binary JPEG); text
+/// previews are returned inline in `text`.
+#[derive(Debug, Serialize)]
+pub struct FilePreviewDto {
+    /// `pending` | `ready` | `unsupported` | `failed`
+    pub status: String,
+    /// `thumbnail` | `text`
+    pub kind: String,
+    /// Stored content type of the preview (e.g. `image/jpeg`, `text/plain`).
+    pub mime_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct FileListDto {
     pub files: Vec<FileDto>,
