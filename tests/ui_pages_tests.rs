@@ -988,3 +988,24 @@ fn test_admin_page_upload_limit_settings_ui() {
         "upload limit inputs should be bound to form state"
     );
 }
+
+#[test]
+fn test_files_page_download_progress_panel() {
+    let html = versioned(FILES_HTML);
+    assert!(
+        html.contains("Downloading...") && html.contains("Downloads complete"),
+        "files page should show a download progress panel"
+    );
+    assert!(
+        html.contains("startDownload: function") && html.contains("cancelDownload: function"),
+        "downloads should be streamed with progress and support cancellation"
+    );
+    assert!(
+        html.contains("x-for=\"d in downloads.slice().reverse()\" :key=\"d.id\""),
+        "files page should render individual download statuses"
+    );
+    assert!(
+        html.contains("fmtBytes(d.loaded)"),
+        "download progress should display transferred bytes"
+    );
+}

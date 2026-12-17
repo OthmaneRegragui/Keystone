@@ -302,6 +302,9 @@
         /* Files above this size use resumable chunked uploads (each chunk is a
            separate request, keeping requests well under reverse-proxy limits). */
         var CHUNKED_UPLOAD_THRESHOLD = 64 * 1024 * 1024;
+        /* AbortControllers for active downloads, kept outside Alpine's
+           reactive proxy so calling abort() uses the raw controller. */
+        var activeDownloadControllers = {};
         function fmtBytes(b) {
             var n = Number(b);
             if (!Number.isFinite(n) || n <= 0) return '0 B';
@@ -364,6 +367,10 @@
                 /* upload queue */
                 uploads: [],
                 uploadIdCounter: 0,
+                /* download queue (streamed fetch progress) */
+                downloads: [],
+                downloadIdCounter: 0,
+                downloadAutoHideTimer: null,
                 /* "Push to FTP": re-upload pending local files to the remote */
                 syncPushing: false,
                 autoHideTimer: null,
@@ -2451,28 +2458,184 @@
                 /* ── Download / Delete ── */
                 downloadFile: function(userFileId, fileName) {
                     var self = this;
-                    self.authFetch('/api/files/' + userFileId + '/download')
+                    var entry = {
+                        id: ++self.downloadIdCounter,
+                        userFileId: userFileId,
+                        name: fileName || 'download',
+                        status: 'downloading',
+                        progress: 0,
+                        loaded: 0,
+                        total: 0,
+                        error: ''
+                    };
+                    self.downloads.push(entry);
+                    self.refreshDownloads();
+                    self.startDownload(entry);
+                    self.cancelDownloadAutoHide();
+                },
+                startDownload: function(entry) {
+                    var self = this;
+                    entry.status = 'downloading';
+                    entry.progress = 0;
+                    entry.loaded = 0;
+                    entry.total = 0;
+                    entry.error = '';
+                    self.refreshDownloads();
+
+                    var token = null;
+                    try { token = localStorage.getItem('token'); } catch (e) {}
+                    var opts = {};
+                    if (token) opts.headers = { 'Authorization': 'Bearer ' + token };
+                    if (typeof AbortController !== 'undefined') {
+                        var controller = new AbortController();
+                        activeDownloadControllers[entry.id] = controller;
+                        opts.signal = controller.signal;
+                    }
+
+                    fetch('/api/files/' + encodeURIComponent(entry.userFileId) + '/download', opts)
                         .then(function(r) {
-                            if (!r.ok) throw new Error('Download failed');
+                            if (r.status === 401) { clearAuth(); window.location.href = '/login'; throw new Error('Session expired'); }
+                            if (!r.ok) {
+                                return r.json().catch(function() { return {}; }).then(function(j) {
+                                    throw new Error((j && (j.detail || j.message)) || 'Download failed');
+                                });
+                            }
                             var cd = r.headers.get('content-disposition');
-                            var name = fileName || 'download';
                             if (cd) {
                                 var m = cd.match(/filename="?([^";\n]+)"?/i);
-                                if (m) name = decodeURIComponent(m[1]);
+                                if (m) {
+                                    try { entry.name = decodeURIComponent(m[1]); } catch (e) { entry.name = m[1]; }
+                                }
                             }
-                            return r.blob().then(function(blob) { return { blob: blob, name: name }; });
+                            var total = parseInt(r.headers.get('content-length') || '0', 10) || 0;
+                            if (total > 0) entry.total = total;
+                            self.refreshDownloads();
+
+                            /* Fall back to a buffered blob when streaming reads
+                               are unavailable (older browsers). */
+                            if (!r.body || typeof r.body.getReader !== 'function') {
+                                return r.blob().then(function(blob) {
+                                    return { blob: blob, type: blob.type || 'application/octet-stream' };
+                                });
+                            }
+
+                            var reader = r.body.getReader();
+                            var chunks = [];
+                            var received = 0;
+                            var lastRender = 0;
+                            function pump() {
+                                return reader.read().then(function(result) {
+                                    if (result.done) {
+                                        return { chunks: chunks, type: r.headers.get('content-type') || 'application/octet-stream' };
+                                    }
+                                    var value = result.value;
+                                    if (value) {
+                                        chunks.push(value);
+                                        received += value.byteLength;
+                                        entry.loaded = received;
+                                        if (entry.total > 0) {
+                                            entry.progress = Math.min(99, Math.round((received / entry.total) * 100));
+                                        }
+                                        var now = Date.now();
+                                        if (now - lastRender >= 100) {
+                                            lastRender = now;
+                                            self.refreshDownloads();
+                                        }
+                                    }
+                                    return pump();
+                                });
+                            }
+                            return pump();
                         })
                         .then(function(result) {
-                            var url = URL.createObjectURL(result.blob);
+                            if (entry.status !== 'downloading') return;
+                            var blob = result.blob || new Blob(result.chunks || [], { type: result.type || 'application/octet-stream' });
+                            var url = URL.createObjectURL(blob);
                             var a = document.createElement('a');
                             a.href = url;
-                            a.download = result.name;
+                            a.download = entry.name || 'download';
                             document.body.appendChild(a);
                             a.click();
                             document.body.removeChild(a);
-                            URL.revokeObjectURL(url);
+                            setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
+                            delete activeDownloadControllers[entry.id];
+                            entry.loaded = blob.size;
+                            if (!entry.total) entry.total = blob.size;
+                            entry.progress = 100;
+                            entry.status = 'done';
+                            self.refreshDownloads();
+                            self.scheduleDownloadAutoHide();
                         })
-                        .catch(function() { alert('Download failed'); });
+                        .catch(function(err) {
+                            delete activeDownloadControllers[entry.id];
+                            if (entry.status === 'cancelled') { self.refreshDownloads(); return; }
+                            entry.status = 'error';
+                            entry.error = (err && err.name === 'AbortError')
+                                ? 'Download cancelled'
+                                : ((err && err.message) ? err.message : 'Download failed');
+                            self.refreshDownloads();
+                            self.scheduleDownloadAutoHide();
+                        });
+                },
+                cancelDownload: function(entry) {
+                    if (!entry) return;
+                    var controller = activeDownloadControllers[entry.id];
+                    if (controller) {
+                        try { controller.abort(); } catch (e) {}
+                        delete activeDownloadControllers[entry.id];
+                    }
+                    if (entry.status === 'downloading') {
+                        entry.status = 'cancelled';
+                        entry.progress = 0;
+                        entry.error = '';
+                    }
+                    this.refreshDownloads();
+                },
+                retryDownload: function(entry) {
+                    if (!entry) return;
+                    this.cancelDownloadAutoHide();
+                    this.startDownload(entry);
+                },
+                refreshDownloads: function() {
+                    this.downloads = this.downloads.slice();
+                },
+                hasActiveDownloads: function() {
+                    return this.downloads.some(function(d) { return d.status === 'downloading'; });
+                },
+                finishedDownloadsCleanly: function() {
+                    return this.downloads.length > 0 && !this.hasActiveDownloads() &&
+                        !this.downloads.some(function(d) { return d.status === 'error' || d.status === 'cancelled'; });
+                },
+                scheduleDownloadAutoHide: function() {
+                    var self = this;
+                    if (self.downloadAutoHideTimer) { clearTimeout(self.downloadAutoHideTimer); self.downloadAutoHideTimer = null; }
+                    if (!self.finishedDownloadsCleanly()) return;
+                    self.downloadAutoHideTimer = setTimeout(function() {
+                        self.downloadAutoHideTimer = null;
+                        self.downloads = self.downloads.filter(function(d) { return d.status !== 'done'; });
+                    }, 4000);
+                },
+                cancelDownloadAutoHide: function() {
+                    if (this.downloadAutoHideTimer) { clearTimeout(this.downloadAutoHideTimer); this.downloadAutoHideTimer = null; }
+                },
+                removeDownload: function(id) {
+                    var entry = this.downloads.find(function(d) { return d.id === id; });
+                    if (entry) this.cancelDownload(entry);
+                    this.downloads = this.downloads.filter(function(d) { return d.id !== id; });
+                    delete activeDownloadControllers[id];
+                    this.scheduleDownloadAutoHide();
+                },
+                clearCompletedDownloads: function() {
+                    this.downloads = this.downloads.filter(function(d) { return d.status !== 'done'; });
+                    this.scheduleDownloadAutoHide();
+                },
+                clearAllDownloads: function() {
+                    var self = this;
+                    self.downloads.forEach(function(d) {
+                        if (d.status === 'downloading') self.cancelDownload(d);
+                    });
+                    self.downloads = [];
+                    self.cancelDownloadAutoHide();
                 },
                 deleteFile: function(userFileId, name) {
                     if (!confirm('Delete "' + name + '"?')) return;
@@ -3635,73 +3798,143 @@
                 </div>
             </div>
 
-            <!-- Upload Progress Panel -->
-            <div x-show="uploads.length > 0" x-cloak x-transition:enter="transition ease-out duration-300"
-                x-transition:enter-start="translate-y-4 opacity-0" x-transition:enter-end="translate-y-0 opacity-100"
-                class="fixed bottom-4 right-4 left-4 z-50 w-auto sm:bottom-10 sm:right-6 sm:left-auto sm:w-80 bg-white rounded-xl shadow-2xl border border-gray-200 overflow-hidden"
+            <!-- Download / Upload Progress Panels -->
+            <div x-show="uploads.length > 0 || downloads.length > 0" x-cloak
+                class="fixed bottom-4 right-4 left-4 z-50 w-auto sm:bottom-10 sm:right-6 sm:left-auto sm:w-80 flex flex-col gap-3 pointer-events-none"
                 style="display:none;">
-                <!-- Header -->
-                <div class="flex items-center justify-between px-4 py-2.5 bg-gray-50 border-b border-gray-200">
-                    <div class="flex items-center gap-2">
-                        <template x-if="hasActiveUploads()">
-                            <svg class="w-3.5 h-3.5 text-indigo-500 animate-spin" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
-                        </template>
-                        <template x-if="!hasActiveUploads()">
-                            <svg class="w-3.5 h-3.5 text-green-500" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"/></svg>
-                        </template>
-                        <span class="text-sm font-medium text-gray-900" x-text="hasActiveUploads() ? 'Uploading...' : 'Uploads complete'"></span>
+                <!-- Download Progress Panel -->
+                <div x-show="downloads.length > 0" x-transition:enter="transition ease-out duration-300"
+                    x-transition:enter-start="translate-y-4 opacity-0" x-transition:enter-end="translate-y-0 opacity-100"
+                    class="pointer-events-auto bg-white rounded-xl shadow-2xl border border-gray-200 overflow-hidden">
+                    <div class="flex items-center justify-between px-4 py-2.5 bg-gray-50 border-b border-gray-200">
+                        <div class="flex items-center gap-2">
+                            <template x-if="hasActiveDownloads()">
+                                <svg class="w-3.5 h-3.5 text-indigo-500 animate-spin" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
+                            </template>
+                            <template x-if="!hasActiveDownloads()">
+                                <svg class="w-3.5 h-3.5 text-green-500" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"/></svg>
+                            </template>
+                            <span class="text-sm font-medium text-gray-900" x-text="hasActiveDownloads() ? 'Downloading...' : 'Downloads complete'"></span>
+                        </div>
+                        <div class="flex items-center gap-1">
+                            <button x-show="!hasActiveDownloads()" x-on:click="clearCompletedDownloads()"
+                                class="text-xs text-gray-400 hover:text-gray-600 px-2 py-1 rounded hover:bg-gray-100 transition">Clear done</button>
+                            <button x-on:click="clearAllDownloads()"
+                                class="p-1 rounded text-gray-400 hover:text-gray-600 hover:bg-gray-100 transition">
+                                <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
+                            </button>
+                        </div>
                     </div>
-                    <div class="flex items-center gap-1">
-                        <button x-show="!hasActiveUploads()" x-on:click="clearCompleted()"
-                            class="text-xs text-gray-400 hover:text-gray-600 px-2 py-1 rounded hover:bg-gray-100 transition">Clear done</button>
-                        <button x-on:click="clearAllUploads()"
-                            class="p-1 rounded text-gray-400 hover:text-gray-600 hover:bg-gray-100 transition">
-                            <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
-                        </button>
+                    <div class="max-h-56 overflow-y-auto divide-y divide-gray-100">
+                        <template x-for="d in downloads.slice().reverse()" :key="d.id">
+                            <div class="px-4 py-2.5">
+                                <div class="flex items-center justify-between mb-1">
+                                    <div class="flex items-center gap-2 min-w-0 flex-1">
+                                        <template x-if="d.status === 'downloading'">
+                                            <svg class="w-3 h-3 text-indigo-500 shrink-0 animate-spin" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
+                                        </template>
+                                        <template x-if="d.status === 'done'">
+                                            <svg class="w-3 h-3 text-green-500 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"/></svg>
+                                        </template>
+                                        <template x-if="d.status === 'error'">
+                                            <svg class="w-3 h-3 text-red-500 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
+                                        </template>
+                                        <template x-if="d.status === 'cancelled'">
+                                            <svg class="w-3 h-3 text-amber-500 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
+                                        </template>
+                                        <span class="text-xs text-gray-900 truncate" x-text="d.name" :title="d.name"></span>
+                                    </div>
+                                    <div class="flex items-center gap-2 shrink-0 ml-2">
+                                        <span class="text-[10px] text-gray-400" x-show="d.status === 'downloading'" x-text="d.progress + '%'"></span>
+                                        <span class="text-[10px] text-green-500 font-medium" x-show="d.status === 'done'">Done</span>
+                                        <span class="text-[10px] text-amber-600 font-medium" x-show="d.status === 'cancelled'">Cancelled</span>
+                                        <button x-show="d.status === 'downloading'" x-on:click="cancelDownload(d)" class="text-[10px] text-gray-400 hover:text-red-600 hover:underline font-medium">Cancel</button>
+                                        <button x-show="d.status === 'error' || d.status === 'cancelled'" x-on:click="retryDownload(d)" class="text-[10px] text-indigo-600 hover:underline font-medium">Retry</button>
+                                        <button x-on:click="removeDownload(d.id)" class="p-0.5 rounded text-gray-300 hover:text-gray-500 hover:bg-gray-100 transition">
+                                            <svg class="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
+                                        </button>
+                                    </div>
+                                </div>
+                                <div class="w-full bg-gray-100 rounded-full h-1 overflow-hidden">
+                                    <div class="h-full rounded-full transition-all duration-300 ease-out"
+                                        :class="{ 'bg-indigo-500': d.status === 'downloading', 'bg-green-500': d.status === 'done', 'bg-red-400': d.status === 'error', 'bg-amber-400': d.status === 'cancelled' }"
+                                        :style="'width: ' + d.progress + '%'"></div>
+                                </div>
+                                <p x-show="d.status === 'downloading'" class="text-[10px] text-gray-400 mt-0.5"
+                                    x-text="d.total > 0 ? fmtBytes(d.loaded) + ' of ' + fmtBytes(d.total) : fmtBytes(d.loaded)"></p>
+                                <p x-show="d.status === 'error'" class="text-[10px] text-red-500 mt-0.5" x-text="d.error"></p>
+                            </div>
+                        </template>
                     </div>
                 </div>
-                <!-- File List -->
-                <div class="max-h-56 overflow-y-auto divide-y divide-gray-100">
-                    <template x-for="u in uploads.slice().reverse()" :key="u.id">
-                        <div class="px-4 py-2.5">
-                            <div class="flex items-center justify-between mb-1">
-                                <div class="flex items-center gap-2 min-w-0 flex-1">
-                                    <template x-if="u.status === 'uploading'">
-                                        <svg class="w-3 h-3 text-indigo-500 shrink-0 animate-spin" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
-                                    </template>
-                                    <template x-if="u.status === 'done'">
-                                        <svg class="w-3 h-3 text-green-500 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"/></svg>
-                                    </template>
-                                    <template x-if="u.status === 'error'">
-                                        <svg class="w-3 h-3 text-red-500 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
-                                    </template>
-                                    <template x-if="u.status === 'duplicate'">
-                                        <svg class="w-3 h-3 text-amber-500 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/></svg>
-                                    </template>
-                                    <template x-if="u.status === 'pending'">
-                                        <svg class="w-3 h-3 text-gray-300 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><circle cx="12" cy="12" r="3" fill="currentColor"/></svg>
-                                    </template>
-                                    <span class="text-xs text-gray-900 truncate" x-text="u.name" :title="u.name"></span>
-                                </div>
-                                <div class="flex items-center gap-2 shrink-0 ml-2">
-                                    <span class="text-[10px] text-gray-400" x-show="u.status === 'uploading' && !u.sync" x-text="u.progress + '%'"></span>
-                                    <span class="text-[10px] text-green-500 font-medium" x-show="u.status === 'done'">Done</span>
-                                    <span class="text-[10px] text-amber-600 font-medium" x-show="u.status === 'duplicate'">Already exists</span>
-                                    <button x-show="u.status === 'error'" x-on:click="retryUpload(u)" class="text-[10px] text-indigo-600 hover:underline font-medium">Retry</button>
-                                    <button x-on:click="removeUpload(u.id)" class="p-0.5 rounded text-gray-300 hover:text-gray-500 hover:bg-gray-100 transition">
-                                        <svg class="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
-                                    </button>
-                                </div>
-                            </div>
-                            <div class="w-full bg-gray-100 rounded-full h-1 overflow-hidden">
-                                <div class="h-full rounded-full transition-all duration-300 ease-out"
-                                    :class="{ 'bg-indigo-500': u.status === 'uploading', 'bg-green-500': u.status === 'done', 'bg-red-400': u.status === 'error', 'bg-amber-400': u.status === 'duplicate', 'bg-gray-200': u.status === 'pending' }"
-                                    :style="'width: ' + u.progress + '%'"></div>
-                            </div>
-                            <p x-show="u.status === 'error'" class="text-[10px] text-red-500 mt-0.5" x-text="u.error"></p>
-                            <p x-show="u.status === 'duplicate'" class="text-[10px] text-amber-600 mt-0.5">Choose Replace or Ignore</p>
+
+                <!-- Upload Progress Panel -->
+                <div x-show="uploads.length > 0" x-transition:enter="transition ease-out duration-300"
+                    x-transition:enter-start="translate-y-4 opacity-0" x-transition:enter-end="translate-y-0 opacity-100"
+                    class="pointer-events-auto bg-white rounded-xl shadow-2xl border border-gray-200 overflow-hidden">
+                    <!-- Header -->
+                    <div class="flex items-center justify-between px-4 py-2.5 bg-gray-50 border-b border-gray-200">
+                        <div class="flex items-center gap-2">
+                            <template x-if="hasActiveUploads()">
+                                <svg class="w-3.5 h-3.5 text-indigo-500 animate-spin" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
+                            </template>
+                            <template x-if="!hasActiveUploads()">
+                                <svg class="w-3.5 h-3.5 text-green-500" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"/></svg>
+                            </template>
+                            <span class="text-sm font-medium text-gray-900" x-text="hasActiveUploads() ? 'Uploading...' : 'Uploads complete'"></span>
                         </div>
-                    </template>
+                        <div class="flex items-center gap-1">
+                            <button x-show="!hasActiveUploads()" x-on:click="clearCompleted()"
+                                class="text-xs text-gray-400 hover:text-gray-600 px-2 py-1 rounded hover:bg-gray-100 transition">Clear done</button>
+                            <button x-on:click="clearAllUploads()"
+                                class="p-1 rounded text-gray-400 hover:text-gray-600 hover:bg-gray-100 transition">
+                                <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
+                            </button>
+                        </div>
+                    </div>
+                    <!-- File List -->
+                    <div class="max-h-56 overflow-y-auto divide-y divide-gray-100">
+                        <template x-for="u in uploads.slice().reverse()" :key="u.id">
+                            <div class="px-4 py-2.5">
+                                <div class="flex items-center justify-between mb-1">
+                                    <div class="flex items-center gap-2 min-w-0 flex-1">
+                                        <template x-if="u.status === 'uploading'">
+                                            <svg class="w-3 h-3 text-indigo-500 shrink-0 animate-spin" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
+                                        </template>
+                                        <template x-if="u.status === 'done'">
+                                            <svg class="w-3 h-3 text-green-500 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"/></svg>
+                                        </template>
+                                        <template x-if="u.status === 'error'">
+                                            <svg class="w-3 h-3 text-red-500 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
+                                        </template>
+                                        <template x-if="u.status === 'duplicate'">
+                                            <svg class="w-3 h-3 text-amber-500 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"/></svg>
+                                        </template>
+                                        <template x-if="u.status === 'pending'">
+                                            <svg class="w-3 h-3 text-gray-300 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><circle cx="12" cy="12" r="3" fill="currentColor"/></svg>
+                                        </template>
+                                        <span class="text-xs text-gray-900 truncate" x-text="u.name" :title="u.name"></span>
+                                    </div>
+                                    <div class="flex items-center gap-2 shrink-0 ml-2">
+                                        <span class="text-[10px] text-gray-400" x-show="u.status === 'uploading' && !u.sync" x-text="u.progress + '%'"></span>
+                                        <span class="text-[10px] text-green-500 font-medium" x-show="u.status === 'done'">Done</span>
+                                        <span class="text-[10px] text-amber-600 font-medium" x-show="u.status === 'duplicate'">Already exists</span>
+                                        <button x-show="u.status === 'error'" x-on:click="retryUpload(u)" class="text-[10px] text-indigo-600 hover:underline font-medium">Retry</button>
+                                        <button x-on:click="removeUpload(u.id)" class="p-0.5 rounded text-gray-300 hover:text-gray-500 hover:bg-gray-100 transition">
+                                            <svg class="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
+                                        </button>
+                                    </div>
+                                </div>
+                                <div class="w-full bg-gray-100 rounded-full h-1 overflow-hidden">
+                                    <div class="h-full rounded-full transition-all duration-300 ease-out"
+                                        :class="{ 'bg-indigo-500': u.status === 'uploading', 'bg-green-500': u.status === 'done', 'bg-red-400': u.status === 'error', 'bg-amber-400': u.status === 'duplicate', 'bg-gray-200': u.status === 'pending' }"
+                                        :style="'width: ' + u.progress + '%'"></div>
+                                </div>
+                                <p x-show="u.status === 'error'" class="text-[10px] text-red-500 mt-0.5" x-text="u.error"></p>
+                                <p x-show="u.status === 'duplicate'" class="text-[10px] text-amber-600 mt-0.5">Choose Replace or Ignore</p>
+                            </div>
+                        </template>
+                    </div>
                 </div>
             </div>
         </main>
