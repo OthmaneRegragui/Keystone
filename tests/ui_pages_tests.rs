@@ -1005,8 +1005,33 @@ fn test_files_page_download_progress_panel() {
         "files page should render individual download statuses"
     );
     assert!(
-        html.contains("fmtBytes(d.loaded)"),
+        html.contains("transferStatsText(d)") && html.contains("fmtBytes(t.loaded)"),
         "download progress should display transferred bytes"
+    );
+}
+
+#[test]
+fn test_files_page_transfer_eta_and_speed() {
+    let html = versioned(FILES_HTML);
+    assert!(
+        html.contains("applyTransferProgress: function") && html.contains("resetTransferStats: function"),
+        "uploads and downloads should share speed/ETA progress tracking"
+    );
+    assert!(
+        html.contains("fmtDuration(t.eta)") && html.contains("fmtBytes(t.speed)"),
+        "transfer status should show speed and remaining time"
+    );
+    assert!(
+        html.contains("x-text=\"transferStatsText(u)\""),
+        "upload progress panel should show transferred bytes, speed and ETA"
+    );
+    assert!(
+        html.contains("x-text=\"transferStatsText(d)\""),
+        "download progress panel should show transferred bytes, speed and ETA"
+    );
+    assert!(
+        html.contains("Finalizing…") && html.contains("Saving…"),
+        "near-complete transfers should indicate finalization"
     );
 }
 

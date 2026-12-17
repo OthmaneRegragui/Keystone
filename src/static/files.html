@@ -312,6 +312,21 @@
             var i = Math.min(Math.floor(Math.log(n) / Math.log(1024)), u.length - 1);
             return (n / Math.pow(1024, i)).toFixed(i > 0 ? 1 : 0) + ' ' + u[i];
         }
+        function fmtDuration(seconds) {
+            var s = Number(seconds);
+            if (!isFinite(s) || s < 0) return '';
+            s = Math.max(0, Math.round(s));
+            if (s < 60) return s + 's';
+            var m = Math.floor(s / 60);
+            var rem = s % 60;
+            if (m < 60) return m + 'm ' + (rem < 10 ? '0' : '') + rem + 's';
+            var h = Math.floor(m / 60);
+            m = m % 60;
+            if (h < 24) return h + 'h ' + (m < 10 ? '0' : '') + m + 'm';
+            var d = Math.floor(h / 24);
+            h = h % 24;
+            return d + 'd ' + (h < 10 ? '0' : '') + h + 'h';
+        }
         /* Safe short extension tag for the icon tiles (name is attacker-controlled) */
         function fileExtTag(name, maxLen) {
             var s = String(name || '');
@@ -682,6 +697,10 @@
                             sync: true,
                             status: 'pending',
                             progress: 0,
+                            loaded: 0,
+                            total: file.size || 0,
+                            speed: 0,
+                            eta: null,
                             error: '',
                             uploadName: null,
                             renameAttempt: false,
@@ -1090,7 +1109,10 @@
                             name: file.name,
                             size: file.size,
                             progress: 0,
-                            status: 'pending', /* pending | uploading | done | error | duplicate */
+                            loaded: 0,
+                            total: file.size,
+                            speed: 0,
+                            eta: null,
                             error: '',
                             uploadName: null,
                             renameAttempt: false,
@@ -1121,6 +1143,7 @@
                     self.cancelAutoHide();
                     entry.status = 'uploading';
                     entry.error = '';
+                    self.resetTransferStats(entry, entry.size || (entry.file ? entry.file.size : 0));
                     self.refreshUploads();
                     if (entry.file && entry.file.size > CHUNKED_UPLOAD_THRESHOLD) {
                         self.startChunkedUpload(entry);
@@ -1141,7 +1164,7 @@
                     var xhr = new XMLHttpRequest();
                     xhr.upload.addEventListener('progress', function(e) {
                         if (e.lengthComputable) {
-                            entry.progress = Math.round((e.loaded / e.total) * 100);
+                            self.applyTransferProgress(entry, e.loaded, e.total);
                             self.refreshUploads();
                         }
                     });
@@ -1156,7 +1179,9 @@
                             entry.uploadName = null;
                             entry.renameAttempt = false;
                             entry.status = 'done';
+                            entry.loaded = entry.total || entry.size || 0;
                             entry.progress = 100;
+                            entry.eta = 0;
                             self.refreshUploads();
                             self.loadFolder();
                             self.scheduleAutoHide();
@@ -1167,6 +1192,7 @@
                                 /* Same filename + content already exists: ask the user what to do */
                                 entry.status = 'duplicate';
                                 entry.progress = 0;
+                                entry.loaded = 0;
                                 entry.error = j.detail || '';
                                 self.refreshUploads();
                                 self.openDuplicateDialog(entry);
@@ -1236,6 +1262,7 @@
                                         /* Expired or cancelled: start a fresh session. */
                                         entry.sessionId = null;
                                         entry.progress = 0;
+                                        self.resetTransferStats(entry, entry.file ? entry.file.size : entry.size);
                                         return ensureSession().then(fetchStatus);
                                     }
                                     if (!res.ok) throw new Error(self.formatUploadError(j, 'Could not resume upload'));
@@ -1255,15 +1282,14 @@
                             xhr.upload.addEventListener('progress', function(e) {
                                 if (e.lengthComputable) {
                                     var done = start + e.loaded;
-                                    entry.progress = Math.min(99, Math.round((done / entry.file.size) * 100));
+                                    self.applyTransferProgress(entry, done, entry.file.size);
                                     self.refreshUploads();
                                 }
                             });
                             xhr.addEventListener('load', function() {
                                 if (xhr.status === 401) { clearAuth(); window.location.href = '/login'; reject(new Error('Session expired')); return; }
                                 if (xhr.status >= 200 && xhr.status < 300) {
-                                    var done = end;
-                                    entry.progress = Math.min(99, Math.round((done / entry.file.size) * 100));
+                                    self.applyTransferProgress(entry, end, entry.file.size);
                                     self.refreshUploads();
                                     resolve();
                                 } else {
@@ -1306,8 +1332,8 @@
                             var chunks = status && status.received_chunks ? status.received_chunks : [];
                             for (var r = 0; r < chunks.length; r++) received[chunks[r]] = true;
                             if (chunks.length > 0 && chunks.length < entry.totalChunks) {
-                                var approx = Math.round((chunks.length * entry.chunkSize / entry.file.size) * 100);
-                                entry.progress = Math.max(entry.progress, Math.min(99, approx));
+                                var approxBytes = Math.min(entry.file.size, chunks.length * entry.chunkSize);
+                                self.applyTransferProgress(entry, approxBytes, entry.file.size);
                                 self.refreshUploads();
                             }
                             var chain = Promise.resolve();
@@ -1352,7 +1378,9 @@
                             entry.renameAttempt = false;
                             entry.overwrite = false;
                             entry.status = 'done';
+                            entry.loaded = entry.file ? entry.file.size : (entry.total || entry.size || 0);
                             entry.progress = 100;
+                            entry.eta = 0;
                             self.refreshUploads();
                             self.loadFolder();
                             self.scheduleAutoHide();
@@ -1361,6 +1389,7 @@
                             if (err && err.duplicate) {
                                 entry.status = 'duplicate';
                                 entry.progress = 0;
+                                entry.loaded = 0;
                                 entry.error = err.detail || '';
                                 self.refreshUploads();
                                 self.openDuplicateDialog(entry);
@@ -2456,6 +2485,66 @@
                     this.previewMaximized = false;
                 },
                 /* ── Download / Delete ── */
+                resetTransferStats: function(entry, total) {
+                    if (!entry) return;
+                    entry.loaded = 0;
+                    entry.total = (total && total > 0) ? Number(total) : 0;
+                    entry.speed = 0;
+                    entry.eta = null;
+                    entry._startedAt = Date.now();
+                    entry._lastSampleAt = 0;
+                    entry._lastSampleLoaded = 0;
+                },
+                applyTransferProgress: function(entry, loaded, total) {
+                    if (!entry) return;
+                    var now = Date.now();
+                    var nextLoaded = Math.max(0, Number(loaded) || 0);
+                    if (entry.loaded > 0 && nextLoaded < entry.loaded) nextLoaded = entry.loaded;
+                    if (total && total > 0) entry.total = Number(total);
+                    entry.loaded = nextLoaded;
+                    if (entry.total > 0) {
+                        entry.progress = Math.min(99, Math.round((entry.loaded / entry.total) * 100));
+                    }
+                    if (!entry._startedAt) entry._startedAt = now;
+                    if (!entry._lastSampleAt) {
+                        entry._lastSampleAt = now;
+                        entry._lastSampleLoaded = entry.loaded;
+                    } else {
+                        var dt = (now - entry._lastSampleAt) / 1000;
+                        if (dt >= 0.25) {
+                            var delta = entry.loaded - entry._lastSampleLoaded;
+                            if (delta > 0) {
+                                var inst = delta / dt;
+                                entry.speed = entry.speed > 0 ? (entry.speed * 0.6 + inst * 0.4) : inst;
+                            } else if (delta === 0 && entry.speed > 0) {
+                                entry.speed = entry.speed * 0.85;
+                            }
+                            entry._lastSampleAt = now;
+                            entry._lastSampleLoaded = entry.loaded;
+                        }
+                    }
+                    if (entry.total > 0 && entry.loaded >= entry.total) {
+                        entry.eta = 0;
+                    } else if (entry.speed > 0 && entry.total > 0) {
+                        entry.eta = (entry.total - entry.loaded) / entry.speed;
+                    }
+                },
+                transferStatsText: function(t) {
+                    if (!t) return '';
+                    var parts = [];
+                    if (t.total > 0) parts.push(fmtBytes(t.loaded) + ' of ' + fmtBytes(t.total));
+                    else if (t.loaded > 0) parts.push(fmtBytes(t.loaded));
+                    var active = t.status === 'uploading' || t.status === 'downloading';
+                    if (active && t.speed > 0) parts.push(fmtBytes(t.speed) + '/s');
+                    if (active) {
+                        if (t.total > 0 && t.loaded >= t.total) {
+                            parts.push(t.status === 'uploading' ? 'Finalizing…' : 'Saving…');
+                        } else if (t.eta != null && isFinite(t.eta)) {
+                            parts.push(fmtDuration(t.eta) + ' left');
+                        }
+                    }
+                    return parts.join(' · ');
+                },
                 downloadFile: function(userFileId, fileName) {
                     var self = this;
                     var entry = {
@@ -2466,6 +2555,8 @@
                         progress: 0,
                         loaded: 0,
                         total: 0,
+                        speed: 0,
+                        eta: null,
                         error: ''
                     };
                     self.downloads.push(entry);
@@ -2477,9 +2568,8 @@
                     var self = this;
                     entry.status = 'downloading';
                     entry.progress = 0;
-                    entry.loaded = 0;
-                    entry.total = 0;
                     entry.error = '';
+                    self.resetTransferStats(entry, 0);
                     self.refreshDownloads();
 
                     var token = null;
@@ -2532,10 +2622,7 @@
                                     if (value) {
                                         chunks.push(value);
                                         received += value.byteLength;
-                                        entry.loaded = received;
-                                        if (entry.total > 0) {
-                                            entry.progress = Math.min(99, Math.round((received / entry.total) * 100));
-                                        }
+                                        self.applyTransferProgress(entry, received, entry.total);
                                         var now = Date.now();
                                         if (now - lastRender >= 100) {
                                             lastRender = now;
@@ -2562,6 +2649,7 @@
                             entry.loaded = blob.size;
                             if (!entry.total) entry.total = blob.size;
                             entry.progress = 100;
+                            entry.eta = 0;
                             entry.status = 'done';
                             self.refreshDownloads();
                             self.scheduleDownloadAutoHide();
@@ -3861,7 +3949,7 @@
                                         :style="'width: ' + d.progress + '%'"></div>
                                 </div>
                                 <p x-show="d.status === 'downloading'" class="text-[10px] text-gray-400 mt-0.5"
-                                    x-text="d.total > 0 ? fmtBytes(d.loaded) + ' of ' + fmtBytes(d.total) : fmtBytes(d.loaded)"></p>
+                                    x-text="transferStatsText(d)"></p>
                                 <p x-show="d.status === 'error'" class="text-[10px] text-red-500 mt-0.5" x-text="d.error"></p>
                             </div>
                         </template>
@@ -3930,6 +4018,8 @@
                                         :class="{ 'bg-indigo-500': u.status === 'uploading', 'bg-green-500': u.status === 'done', 'bg-red-400': u.status === 'error', 'bg-amber-400': u.status === 'duplicate', 'bg-gray-200': u.status === 'pending' }"
                                         :style="'width: ' + u.progress + '%'"></div>
                                 </div>
+                                <p x-show="u.status === 'uploading' && !u.sync" class="text-[10px] text-gray-400 mt-0.5"
+                                    x-text="transferStatsText(u)"></p>
                                 <p x-show="u.status === 'error'" class="text-[10px] text-red-500 mt-0.5" x-text="u.error"></p>
                                 <p x-show="u.status === 'duplicate'" class="text-[10px] text-amber-600 mt-0.5">Choose Replace or Ignore</p>
                             </div>
