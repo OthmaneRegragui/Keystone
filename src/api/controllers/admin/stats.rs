@@ -26,18 +26,24 @@ pub async fn get_stats(
     let deleted_user_files = UserFileRepository::count_deleted(state.db.pool()).await.unwrap_or(0);
     let deleted_user_files_size = UserFileRepository::size_deleted(state.db.pool()).await.unwrap_or(0);
     let (orphaned_physical_files, orphaned_physical_files_size) = UserFileRepository::orphaned_physical_files_global(state.db.pool()).await.unwrap_or((0, 0));
-    let settings = AdminSettingRepository::get_platform_settings(state.db.pool()).await
-        .unwrap_or_else(|_| crate::models::PlatformSettings {
-            block_registrations: true,
-            allow_user_api_keys: false,
-            allow_user_bots: false,
-            allow_user_password_change: false,
-            allow_user_sharing: true,
-            captcha_site_key: String::new(),
-            captcha_enabled: false,
-            captcha_secret_configured: false,
-            captcha_configured: false,
-        });
+    let settings = AdminSettingRepository::get_platform_settings_with_storage(
+        state.db.pool(),
+        &state.config.storage,
+    )
+    .await
+    .unwrap_or_else(|_| crate::models::PlatformSettings {
+        block_registrations: true,
+        allow_user_api_keys: false,
+        allow_user_bots: false,
+        allow_user_password_change: false,
+        allow_user_sharing: true,
+        captcha_site_key: String::new(),
+        captcha_enabled: false,
+        captcha_secret_configured: false,
+        captcha_configured: false,
+        max_upload_size_mb: state.config.storage.max_upload_size_mb,
+        upload_chunk_size_mb: state.config.storage.upload_chunk_size_mb,
+    });
 
     Ok(Json(AdminStatsDto {
         total_users,

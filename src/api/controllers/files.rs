@@ -1366,10 +1366,11 @@ pub async fn upload(
     auth_user.require_scope("files:write")?;
     auth_user.require_bot_capability(BotCapability::Upload)?;
 
-    // Enforce the configured upload size limit while streaming the body — the
-    // file payload is never buffered in memory, so a client cannot exhaust
-    // server memory before the limit is applied.
-    let max_bytes = state.config.storage.max_upload_size_bytes();
+    // Enforce the effective upload size limit (admin setting, with config
+    // fallback) while streaming the body — the file payload is never buffered
+    // in memory, so a client cannot exhaust server memory before the limit is
+    // applied.
+    let max_bytes = state.upload_limits().await?.max_upload_size_bytes();
 
     let mut original_name: Option<String> = None;
     let mut mime_type: Option<String> = None;

@@ -242,15 +242,11 @@ async fn main() {
         .await;
     });
 
-    // axum's default body limit (2 MiB) would otherwise reject multipart
-    // uploads larger than that before the handler's own per-field cap applies.
-    let upload_limit = settings
-        .storage
-        .max_upload_size_mb
-        .saturating_mul(1024 * 1024)
-        .saturating_add(4 * 1024 * 1024) as usize;
-    let api_routes =
-        keystone::api_routes().layer(axum::extract::DefaultBodyLimit::max(upload_limit));
+    // Upload routes disable axum's default body limit and enforce the
+    // effective admin-configured limit while streaming, so changing the limit
+    // in the admin panel takes effect without restarting. Other routes keep
+    // axum's default 2 MiB limit.
+    let api_routes = keystone::api_routes();
 
     let cors_origins: Vec<HeaderValue> = settings.cors.allowed_origins
         .iter()

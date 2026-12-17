@@ -14,14 +14,23 @@ pub fn api_routes() -> Router<Arc<AppState>> {
     let bot_routes = axum::Router::new()
         .route("/buckets", axum::routing::get(crate::api::controllers::files::list_user_buckets))
         .nest("/files", axum::Router::new()
-            .route("/", axum::routing::post(crate::api::controllers::files::upload).get(crate::api::controllers::files::list_files))
+            .route(
+                "/",
+                axum::routing::post(crate::api::controllers::files::upload)
+                    .get(crate::api::controllers::files::list_files)
+                    .layer(axum::extract::DefaultBodyLimit::disable()),
+            )
             .route("/sync-status", axum::routing::get(crate::api::controllers::files::sync_status))
             .route("/batch-move", axum::routing::post(crate::api::controllers::files::batch_move))
             .route("/batch-copy", axum::routing::post(crate::api::controllers::files::batch_copy))
             .route("/batch-delete", axum::routing::post(crate::api::controllers::files::batch_delete))
             .route("/uploads", axum::routing::post(crate::api::controllers::uploads::create_upload))
             .route("/uploads/:id", axum::routing::get(crate::api::controllers::uploads::get_upload).delete(crate::api::controllers::uploads::cancel_upload))
-            .route("/uploads/:id/chunks/:index", axum::routing::put(crate::api::controllers::uploads::upload_chunk))
+            .route(
+                "/uploads/:id/chunks/:index",
+                axum::routing::put(crate::api::controllers::uploads::upload_chunk)
+                    .layer(axum::extract::DefaultBodyLimit::disable()),
+            )
             .route("/uploads/:id/complete", axum::routing::post(crate::api::controllers::uploads::complete_upload))
             .route("/:id", axum::routing::get(crate::api::controllers::files::get_file).delete(crate::api::controllers::files::delete_file))
             .route("/:id/download", axum::routing::get(crate::api::controllers::files::download_file))
@@ -67,14 +76,23 @@ pub fn api_routes() -> Router<Arc<AppState>> {
                 .route("/dashboard/stats", axum::routing::get(crate::api::controllers::dashboard::stats))
                 .route("/buckets", axum::routing::get(crate::api::controllers::files::list_user_buckets))
                 .nest("/files", axum::Router::new()
-                    .route("/", axum::routing::post(crate::api::controllers::files::upload).get(crate::api::controllers::files::list_files))
+                    .route(
+                "/",
+                axum::routing::post(crate::api::controllers::files::upload)
+                    .get(crate::api::controllers::files::list_files)
+                    .layer(axum::extract::DefaultBodyLimit::disable()),
+            )
                     .route("/sync-status", axum::routing::get(crate::api::controllers::files::sync_status))
                     .route("/batch-move", axum::routing::post(crate::api::controllers::files::batch_move))
                     .route("/batch-copy", axum::routing::post(crate::api::controllers::files::batch_copy))
                     .route("/batch-delete", axum::routing::post(crate::api::controllers::files::batch_delete))
                     .route("/uploads", axum::routing::post(crate::api::controllers::uploads::create_upload))
                     .route("/uploads/:id", axum::routing::get(crate::api::controllers::uploads::get_upload).delete(crate::api::controllers::uploads::cancel_upload))
-                    .route("/uploads/:id/chunks/:index", axum::routing::put(crate::api::controllers::uploads::upload_chunk))
+                    .route(
+                "/uploads/:id/chunks/:index",
+                axum::routing::put(crate::api::controllers::uploads::upload_chunk)
+                    .layer(axum::extract::DefaultBodyLimit::disable()),
+            )
                     .route("/uploads/:id/complete", axum::routing::post(crate::api::controllers::uploads::complete_upload))
                     .route("/:id", axum::routing::get(crate::api::controllers::files::get_file).delete(crate::api::controllers::files::delete_file))
                     .route("/:id/download", axum::routing::get(crate::api::controllers::files::download_file))
@@ -164,10 +182,22 @@ pub fn api_routes() -> Router<Arc<AppState>> {
                     .route("/groups/permissions", axum::routing::put(crate::api::controllers::admin::update_group_permissions))
                     .route("/buckets/:name/export-index", axum::routing::get(crate::api::controllers::admin::export_bucket_index))
                     .route("/buckets/:name/export-zip", axum::routing::get(crate::api::controllers::admin::export_bucket_zip))
-                    .route("/buckets/:name/import-zip", axum::routing::post(crate::api::controllers::admin::import_bucket_zip))
-                    .route("/buckets/:name/import-file", axum::routing::post(crate::api::controllers::admin::import_bucket_file))
+                    .route(
+                        "/buckets/:name/import-zip",
+                        axum::routing::post(crate::api::controllers::admin::import_bucket_zip)
+                            .layer(axum::extract::DefaultBodyLimit::disable()),
+                    )
+                    .route(
+                        "/buckets/:name/import-file",
+                        axum::routing::post(crate::api::controllers::admin::import_bucket_file)
+                            .layer(axum::extract::DefaultBodyLimit::disable()),
+                    )
                     .route("/buckets/:name/import-index", axum::routing::post(crate::api::controllers::admin::import_bucket_index))
-                    .route("/buckets/:name/import-combined", axum::routing::post(crate::api::controllers::admin::import_bucket_combined))
+                    .route(
+                        "/buckets/:name/import-combined",
+                        axum::routing::post(crate::api::controllers::admin::import_bucket_combined)
+                            .layer(axum::extract::DefaultBodyLimit::disable()),
+                    )
                     .route("/api-keys", axum::routing::get(crate::api::controllers::admin::list_all_api_keys))
                     .route("/api-keys", axum::routing::post(crate::api::controllers::admin::create_admin_api_key))
                     .route("/api-keys/revoke", axum::routing::delete(crate::api::controllers::admin::revoke_api_key))

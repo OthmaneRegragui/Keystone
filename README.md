@@ -127,10 +127,9 @@ The public site key is also served by `GET /api/public/settings` (`captcha_enabl
 |----------|-------------|---------|
 | `KEYSTONE__STORAGE__BACKEND` | Storage backend type | `local` |
 | `STORAGE_LOCAL_PATHS` | Comma-separated storage directories | `./storage` |
-| `KEYSTONE__STORAGE__MAX_UPLOAD_SIZE_MB` / `STORAGE_MAX_UPLOAD_SIZE_MB` | Max total file size in MB (single-request and chunked uploads) | `2048` |
-| `KEYSTONE__STORAGE__UPLOAD_CHUNK_SIZE_MB` / `STORAGE_UPLOAD_CHUNK_SIZE_MB` | Chunk size in MB for resumable chunked uploads (also the server-side cap per chunk request) | `24` |
+| Upload limits | Configured in **Administration → Settings** and stored in the database (applied immediately, no restart). Max total file size (default `2048` MB) and chunk size (default `24` MB). The env vars `STORAGE_MAX_UPLOAD_SIZE_MB` / `STORAGE_UPLOAD_CHUNK_SIZE_MB` (or `KEYSTONE__STORAGE__*`) are only optional fallbacks when no admin value is saved. | — |
 
-Resumable chunked uploads keep every HTTP request small enough to pass through a reverse proxy or Cloudflare Tunnel (~100 MB per-request limit). The UI automatically switches to chunked uploads above 64 MB; API clients can use the same endpoints for any file:
+Resumable chunked uploads keep every HTTP request small enough to pass through a reverse proxy or Cloudflare Tunnel (~100 MB per-request limit). The maximum total file size and chunk size are managed from **Administration → Settings** in the web UI and take effect immediately for new uploads. The UI automatically switches to chunked uploads above 64 MB; API clients can use the same endpoints for any file:
 
 | Method | Path | Purpose |
 |--------|------|---------|

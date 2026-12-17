@@ -60,4 +60,10 @@ pub struct PlatformSettings {
     /// enforced. The login captcha is active only when this *and*
     /// `captcha_enabled` are both true.
     pub captcha_configured: bool,
+    /// Maximum total file size accepted for uploads, in MB. Managed from the
+    /// admin panel; falls back to the deployment config default when unset.
+    pub max_upload_size_mb: u64,
+    /// Default/maximum chunk size for resumable chunked uploads, in MB.
+    /// Managed from the admin panel; falls back to the config default.
+    pub upload_chunk_size_mb: u64,
 }

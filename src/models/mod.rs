@@ -33,8 +33,8 @@ pub use share::{SharedItem, SharedItemType};
 pub use storage_object::StorageObject;
 pub use storage_path::StoragePath;
 pub use upload::{
-    UploadChunk, UploadSession, UPLOAD_STATUS_ACTIVE, UPLOAD_STATUS_COMPLETED,
-    UPLOAD_STATUS_COMPLETING,
+    UploadChunk, UploadLimits, UploadSession, UPLOAD_STATUS_ACTIVE,
+    UPLOAD_STATUS_COMPLETED, UPLOAD_STATUS_COMPLETING,
 };
 pub use user::{User, UserRole};
 pub use user_file::UserFile;

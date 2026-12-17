@@ -110,7 +110,8 @@ pub async fn create_upload(
     }
     let total_size = u64::try_from(req.size)
         .map_err(|_| AppError::BadRequest("invalid file size".into()))?;
-    let max_upload = state.config.storage.max_upload_size_bytes();
+    let limits = state.upload_limits().await?;
+    let max_upload = limits.max_upload_size_bytes();
     if total_size > max_upload {
         return Err(AppError::BadRequest(format!(
             "file exceeds maximum allowed size ({} bytes)",
@@ -118,7 +119,7 @@ pub async fn create_upload(
         )));
     }
 
-    let max_chunk = state.config.storage.upload_chunk_size_bytes().max(MIN_CHUNK_SIZE);
+    let max_chunk = limits.upload_chunk_size_bytes().max(MIN_CHUNK_SIZE);
     let chunk_size = req
         .chunk_size
         .unwrap_or(max_chunk)

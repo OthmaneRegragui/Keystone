@@ -141,10 +141,12 @@ pub struct StorageConfig {
     /// Comma-separated list of directories where files are stored.
     /// First path is the default. Example: "/mnt/disk1/storage,/mnt/disk2/storage"
     pub local_paths: Vec<String>,
-    /// Maximum total file size for uploads (single-request and chunked), in MB.
+    /// Fallback maximum total file size for uploads (single-request and
+    /// chunked), in MB. The admin-panel setting overrides this at runtime.
     pub max_upload_size_mb: u64,
-    /// Maximum and default chunk size (MB) for resumable chunked uploads.
-    /// Chunk requests stay well below reverse-proxy per-request limits.
+    /// Fallback maximum/default chunk size (MB) for resumable chunked uploads.
+    /// The admin-panel setting overrides this at runtime. Chunk requests stay
+    /// well below reverse-proxy per-request limits.
     #[serde(default = "default_upload_chunk_size_mb")]
     pub upload_chunk_size_mb: u64,
 }

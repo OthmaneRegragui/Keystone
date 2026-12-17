@@ -32,6 +32,18 @@ impl AppState {
     /// Called when a storage path is created or deleted so buckets pick up a
     /// new FTP/local backend without a restart. FTP backends connect lazily, so
     /// this performs no network I/O.
+    /// Effective upload limits, combining admin settings (database) with the
+    /// deployment config defaults. Read per request so changes saved in the
+    /// admin panel take effect immediately without a restart.
+    pub async fn upload_limits(&self) -> crate::error::AppResult<crate::models::UploadLimits> {
+        crate::db::repos::AdminSettingRepository::get_upload_limits(
+            self.db.pool(),
+            self.config.storage.max_upload_size_mb,
+            self.config.storage.upload_chunk_size_mb,
+        )
+        .await
+    }
+
     pub async fn reload_storage_backends(&self) -> crate::error::AppResult<()> {
         let buckets = crate::db::repos::BucketRepository::list(self.db.pool()).await?;
         let paths = crate::db::repos::StoragePathRepository::list(self.db.pool()).await?;

@@ -31,7 +31,8 @@ use crate::AppState;
 const MAX_ZIP_ENTRIES: usize = 20_000;
 
 /// Total decompressed bytes across all entries may not exceed this multiple of
-/// the configured per-upload limit (`storage.max_upload_size_mb`).
+/// the effective per-upload limit (admin setting, falling back to
+/// `storage.max_upload_size_mb`).
 const MAX_TOTAL_UNCOMPRESSED_MULT: u64 = 10;
 
 /// The uploaded ZIP itself may not exceed this multiple of `max_upload_size_mb`.
@@ -144,9 +145,11 @@ pub async fn import_bucket_zip(
     // Verify bucket exists and can take an import.
     require_blake3_bucket(&state, &bucket_name).await?;
 
-    // Zip-bomb / DoS limits derived from the configured per-upload limit.
-    // Computed before reading the upload so the multipart read itself is bounded.
-    let per_entry_limit = (state.config.storage.max_upload_size_mb * 1024 * 1024) as u64;
+    // Zip-bomb / DoS limits derived from the effective per-upload limit
+    // (admin setting, with config fallback). Computed before reading the upload
+    // so the multipart read itself is bounded.
+    let upload_limits = state.upload_limits().await?;
+    let per_entry_limit = upload_limits.max_upload_size_bytes();
     let total_limit = MAX_TOTAL_UNCOMPRESSED_MULT * per_entry_limit;
     let upload_limit = MAX_ZIP_UPLOAD_MULT * per_entry_limit;
 
@@ -411,9 +414,10 @@ pub async fn import_bucket_file(
     // Verify bucket exists
     require_blake3_bucket(&state, &bucket_name).await?;
 
-    // Enforce the same per-file size limit as regular uploads, computed before
-    // the multipart read so the stream itself is capped.
-    let max_bytes = (state.config.storage.max_upload_size_mb * 1024 * 1024) as usize;
+    // Enforce the same effective per-file size limit as regular uploads,
+    // computed before the multipart read so the stream itself is capped.
+    let upload_limits = state.upload_limits().await?;
+    let max_bytes = upload_limits.max_upload_size_bytes() as usize;
 
     // Extract fields from multipart
     let mut file_data: Option<Bytes> = None;
@@ -459,7 +463,7 @@ pub async fn import_bucket_file(
         return Err(AppError::BadRequest(format!(
             "file too large: {} bytes (max: {} MB)",
             data.len(),
-            state.config.storage.max_upload_size_mb
+            upload_limits.max_upload_size_mb
         )));
     }
 
@@ -898,9 +902,11 @@ pub async fn import_bucket_combined(
     // Verify bucket exists
     require_blake3_bucket(&state, &bucket_name).await?;
 
-    // Zip-bomb / DoS limits derived from the configured per-upload limit.
-    // Computed before the multipart read so both streams are capped as they arrive.
-    let per_entry_limit = (state.config.storage.max_upload_size_mb * 1024 * 1024) as u64;
+    // Zip-bomb / DoS limits derived from the effective per-upload limit
+    // (admin setting, with config fallback). Computed before the multipart read
+    // so both streams are capped as they arrive.
+    let upload_limits = state.upload_limits().await?;
+    let per_entry_limit = upload_limits.max_upload_size_bytes();
     let total_limit = MAX_TOTAL_UNCOMPRESSED_MULT * per_entry_limit;
     let upload_limit = MAX_ZIP_UPLOAD_MULT * per_entry_limit;
 

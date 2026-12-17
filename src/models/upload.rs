@@ -101,3 +101,23 @@ pub struct UploadChunk {
     pub blake3_hash: String,
     pub created_at: DateTime<Utc>,
 }
+
+/// Effective upload limits. Values come from admin settings in the database,
+/// falling back to the deployment config defaults when no admin value is set.
+#[derive(Debug, Clone, Copy)]
+pub struct UploadLimits {
+    pub max_upload_size_mb: u64,
+    pub upload_chunk_size_mb: u64,
+}
+
+impl UploadLimits {
+    pub fn max_upload_size_bytes(&self) -> u64 {
+        self.max_upload_size_mb.saturating_mul(1024 * 1024)
+    }
+
+    pub fn upload_chunk_size_bytes(&self) -> u64 {
+        self.upload_chunk_size_mb
+            .max(1)
+            .saturating_mul(1024 * 1024)
+    }
+}

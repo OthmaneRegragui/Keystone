@@ -773,3 +773,150 @@ async fn test_chunked_upload_quota_folder_and_bot_rules() {
     assert_eq!(done["file"]["name"], "bot-file.bin");
 }
 
+#[tokio::test]
+async fn test_admin_upload_limits_apply_immediately() {
+    let h = harness().await;
+    create_bucket(&h, "limits", true).await;
+    let (_, _, admin_email, admin_password) =
+        helpers::create_test_user(&h.state.db, UserRole::Admin, "adminpass").await;
+    let admin_token = helpers::login_user(&h.app, &admin_email, &admin_password).await;
+
+    // Defaults are exposed in the admin settings payload.
+    let resp = helpers::get_auth(&h.app, "/api/admin/settings", &admin_token).await;
+    assert_eq!(resp.status(), 200);
+    let settings = response_json(resp).await;
+    assert_eq!(
+        settings["max_upload_size_mb"],
+        h.state.config.storage.max_upload_size_mb
+    );
+    assert_eq!(
+        settings["upload_chunk_size_mb"],
+        h.state.config.storage.upload_chunk_size_mb
+    );
+
+    // Save both limits from the admin API (as the web UI does).
+    let resp = helpers::json_put_auth(
+        &h.app,
+        "/api/admin/settings",
+        &json!({ "key": "max_upload_size_mb", "value": "5" }),
+        &admin_token,
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    let resp = helpers::json_put_auth(
+        &h.app,
+        "/api/admin/settings",
+        &json!({ "key": "upload_chunk_size_mb", "value": "1" }),
+        &admin_token,
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+
+    let resp = helpers::get_auth(&h.app, "/api/admin/settings", &admin_token).await;
+    let settings = response_json(resp).await;
+    assert_eq!(settings["max_upload_size_mb"], 5);
+    assert_eq!(settings["upload_chunk_size_mb"], 1);
+
+    // The new chunk size is used as the default for new sessions.
+    let five_mb = 5 * 1024 * 1024;
+    let resp = create_session(
+        &h.app,
+        &h.token,
+        json!({
+            "name": "five.bin",
+            "size": five_mb,
+            "bucket": "limits",
+            "on_conflict": "reject",
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    let session = response_json(resp).await;
+    assert_eq!(session["chunk_size"], 1024 * 1024);
+    assert_eq!(session["total_chunks"], 5);
+    let session_id = session["id"].as_str().unwrap().to_string();
+    let resp = cancel_session(&h.app, &h.token, &session_id).await;
+    assert_eq!(resp.status(), 200);
+
+    // The new max size is enforced immediately, without a restart.
+    let resp = create_session(
+        &h.app,
+        &h.token,
+        json!({
+            "name": "too-large.bin",
+            "size": five_mb + 1,
+            "bucket": "limits",
+            "on_conflict": "reject",
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), 400);
+
+    // Invalid values are rejected and leave the saved limits unchanged.
+    for (key, value) in [
+        ("max_upload_size_mb", "0"),
+        ("max_upload_size_mb", "abc"),
+        ("max_upload_size_mb", "999999999"),
+        ("upload_chunk_size_mb", "0"),
+        ("upload_chunk_size_mb", "2000"),
+    ] {
+        let resp = helpers::json_put_auth(
+            &h.app,
+            "/api/admin/settings",
+            &json!({ "key": key, "value": value }),
+            &admin_token,
+        )
+        .await;
+        assert_eq!(resp.status(), 400, "{key}={value} should be rejected");
+    }
+    let resp = helpers::get_auth(&h.app, "/api/admin/settings", &admin_token).await;
+    let settings = response_json(resp).await;
+    assert_eq!(settings["max_upload_size_mb"], 5);
+    assert_eq!(settings["upload_chunk_size_mb"], 1);
+}
+
+#[tokio::test]
+async fn test_single_upload_respects_admin_limit_without_default_body_limit() {
+    let h = harness().await;
+    create_bucket(&h, "single-limit", true).await;
+    let (_, _, admin_email, admin_password) =
+        helpers::create_test_user(&h.state.db, UserRole::Admin, "adminpass").await;
+    let admin_token = helpers::login_user(&h.app, &admin_email, &admin_password).await;
+    let resp = helpers::json_put_auth(
+        &h.app,
+        "/api/admin/settings",
+        &json!({ "key": "max_upload_size_mb", "value": "3" }),
+        &admin_token,
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+
+    // 3 MiB is above axum's default 2 MiB body limit; the upload route must
+    // enforce the admin-configured limit itself instead of a startup body cap.
+    let data = sample_data(3 * 1024 * 1024);
+    let (content_type, body) = multipart_single(&data, "three.bin", "single-limit");
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/files")
+        .header("content-type", content_type)
+        .header("authorization", format!("Bearer {}", h.token))
+        .body(body)
+        .unwrap();
+    let resp = tower::ServiceExt::oneshot(h.app.clone(), request).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let uploaded = response_json(resp).await;
+    assert_eq!(uploaded["file"]["size"], data.len() as u64);
+
+    // One byte over the admin limit is rejected by the streaming handler.
+    let too_big = sample_data(3 * 1024 * 1024 + 1);
+    let (content_type, body) = multipart_single(&too_big, "too-big.bin", "single-limit");
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/files")
+        .header("content-type", content_type)
+        .header("authorization", format!("Bearer {}", h.token))
+        .body(body)
+        .unwrap();
+    let resp = tower::ServiceExt::oneshot(h.app.clone(), request).await.unwrap();
+    assert_eq!(resp.status(), 400);
+}

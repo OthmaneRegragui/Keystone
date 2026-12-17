@@ -3,6 +3,7 @@ use std::sync::Arc;
 use axum::extract::State;
 use axum::Json;
 use crate::error::{AppError, AppResult};
+use crate::db::repos::settings::{MAX_UPLOAD_SIZE_MB, UPLOAD_CHUNK_SIZE_MB};
 use crate::db::repos::AdminSettingRepository;
 use tracing::{info, warn};
 
@@ -12,6 +13,11 @@ use crate::AppState;
 
 /// Defensive bound on a stored Turnstile key. Real keys are ~35 characters.
 const MAX_CAPTCHA_KEY_LEN: usize = 256;
+/// Admin-panel bounds for upload limits. The maximum file size stays within a
+/// safe i64 byte range; chunk size is capped well above reverse-proxy limits
+/// but low enough to keep per-request memory/disk usage sane.
+const MAX_UPLOAD_SIZE_SETTING_MB: u64 = 1_048_576;
+const MAX_CHUNK_SIZE_SETTING_MB: u64 = 1_024;
 
 /// The version of the currently running server binary.
 pub fn current_version() -> &'static str {
@@ -377,8 +383,25 @@ pub async fn get_settings(
     auth: AuthUser,
 ) -> AppResult<Json<PlatformSettingsDto>> {
     auth.require_admin()?;
-    let settings = AdminSettingRepository::get_platform_settings(state.db.pool()).await?;
+    let settings = AdminSettingRepository::get_platform_settings_with_storage(
+        state.db.pool(),
+        &state.config.storage,
+    )
+    .await?;
     Ok(Json(settings))
+}
+
+fn parse_upload_limit_mb(value: &str, max: u64, key: &str) -> AppResult<u64> {
+    let parsed = value
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| AppError::BadRequest(format!("{key} must be a whole number of MB")))?;
+    if parsed == 0 || parsed > max {
+        return Err(AppError::BadRequest(format!(
+            "{key} must be between 1 and {max} MB"
+        )));
+    }
+    Ok(parsed)
 }
 
 pub async fn update_setting(
@@ -412,6 +435,26 @@ pub async fn update_setting(
             let val = body.value == "true";
             AdminSettingRepository::set_bool(state.db.pool(), "allow_user_sharing", val).await?;
             info!("admin {} set allow_user_sharing={}", auth.username, val);
+        }
+        "max_upload_size_mb" => {
+            let val = parse_upload_limit_mb(
+                &body.value,
+                MAX_UPLOAD_SIZE_SETTING_MB,
+                "max_upload_size_mb",
+            )?;
+            AdminSettingRepository::set(state.db.pool(), MAX_UPLOAD_SIZE_MB, &val.to_string())
+                .await?;
+            info!("admin {} set max_upload_size_mb={}", auth.username, val);
+        }
+        "upload_chunk_size_mb" => {
+            let val = parse_upload_limit_mb(
+                &body.value,
+                MAX_CHUNK_SIZE_SETTING_MB,
+                "upload_chunk_size_mb",
+            )?;
+            AdminSettingRepository::set(state.db.pool(), UPLOAD_CHUNK_SIZE_MB, &val.to_string())
+                .await?;
+            info!("admin {} set upload_chunk_size_mb={}", auth.username, val);
         }
         _ => {
             return Err(AppError::BadRequest(format!("unknown setting key: {}", body.key)));

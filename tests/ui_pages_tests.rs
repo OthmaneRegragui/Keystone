@@ -967,3 +967,24 @@ fn test_admin_page_links_to_subpages() {
         "admin page should reference sub-sections"
     );
 }
+
+#[test]
+fn test_admin_page_upload_limit_settings_ui() {
+    let html = versioned(ADMIN_HTML);
+    assert!(
+        html.contains("max-upload-size-mb"),
+        "admin page should expose the maximum upload size setting"
+    );
+    assert!(
+        html.contains("upload-chunk-size-mb"),
+        "admin page should expose the upload chunk size setting"
+    );
+    assert!(
+        html.contains("saveUploadLimits()"),
+        "admin page should save upload limits through the settings API"
+    );
+    assert!(
+        html.contains("uploadLimits.maxUploadMb") && html.contains("uploadLimits.chunkSizeMb"),
+        "upload limit inputs should be bound to form state"
+    );
+}

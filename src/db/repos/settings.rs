@@ -1,11 +1,14 @@
 use chrono::Utc;
 use crate::error::{AppError, AppResult};
-use crate::models::AdminSetting;
+use crate::models::{AdminSetting, UploadLimits};
 use sqlx::PgPool;
 
 /// `admin_settings` keys backing the login CAPTCHA.
 pub const CAPTCHA_SITE_KEY: &str = "turnstile_site_key";
 pub const CAPTCHA_SECRET_KEY: &str = "turnstile_secret_key";
+/// `admin_settings` keys backing the upload limits shown in the admin panel.
+pub const MAX_UPLOAD_SIZE_MB: &str = "max_upload_size_mb";
+pub const UPLOAD_CHUNK_SIZE_MB: &str = "upload_chunk_size_mb";
 
 pub struct AdminSettingRepository;
 
@@ -62,7 +65,46 @@ impl AdminSettingRepository {
         Self::set(pool, key, if val { "true" } else { "false" }).await
     }
 
+    /// Read a positive integer setting. Missing, malformed or non-positive
+    /// stored values return `None` so callers can fall back to defaults.
+    pub async fn get_u64(pool: &PgPool, key: &str) -> AppResult<Option<u64>> {
+        let raw = Self::get(pool, key).await?;
+        Ok(raw
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|value| *value > 0))
+    }
+
+    /// Effective upload limits: admin settings from the database when set,
+    /// otherwise the deployment config defaults.
+    pub async fn get_upload_limits(
+        pool: &PgPool,
+        fallback_max_upload_mb: u64,
+        fallback_chunk_size_mb: u64,
+    ) -> AppResult<UploadLimits> {
+        let max_upload_size_mb = Self::get_u64(pool, MAX_UPLOAD_SIZE_MB)
+            .await?
+            .unwrap_or_else(|| fallback_max_upload_mb.max(1));
+        let upload_chunk_size_mb = Self::get_u64(pool, UPLOAD_CHUNK_SIZE_MB)
+            .await?
+            .unwrap_or_else(|| fallback_chunk_size_mb.max(1));
+        Ok(UploadLimits {
+            max_upload_size_mb,
+            upload_chunk_size_mb,
+        })
+    }
+
     pub async fn get_platform_settings(pool: &PgPool) -> AppResult<crate::models::PlatformSettings> {
+        Self::get_platform_settings_with_storage(
+            pool,
+            &crate::config::StorageConfig::default(),
+        )
+        .await
+    }
+
+    pub async fn get_platform_settings_with_storage(
+        pool: &PgPool,
+        storage: &crate::config::StorageConfig,
+    ) -> AppResult<crate::models::PlatformSettings> {
         let block_reg = Self::get_bool(pool, "block_registrations").await?;
         let allow_user_api_keys = Self::get_bool(pool, "allow_user_api_keys").await?;
         let allow_user_bots = Self::get_bool(pool, "allow_user_bots").await?;
@@ -72,6 +114,12 @@ impl AdminSettingRepository {
         let captcha_enabled = Self::get_bool(pool, "captcha_enabled").await?;
         let site_key = keys.site_key.trim().to_string();
         let secret_configured = !keys.secret_key.trim().is_empty();
+        let limits = Self::get_upload_limits(
+            pool,
+            storage.max_upload_size_mb,
+            storage.upload_chunk_size_mb,
+        )
+        .await?;
         Ok(crate::models::PlatformSettings {
             block_registrations: block_reg,
             allow_user_api_keys,
@@ -82,6 +130,8 @@ impl AdminSettingRepository {
             captcha_enabled,
             captcha_secret_configured: secret_configured,
             captcha_configured: !site_key.is_empty() && secret_configured,
+            max_upload_size_mb: limits.max_upload_size_mb,
+            upload_chunk_size_mb: limits.upload_chunk_size_mb,
         })
     }
 
