@@ -12,6 +12,7 @@ pub mod preview;
 pub mod share;
 pub mod storage_object;
 pub mod storage_path;
+pub mod upload;
 pub mod user;
 pub mod user_file;
 
@@ -31,5 +32,9 @@ pub use preview::{FilePreview, PreviewKind, PreviewStatus};
 pub use share::{SharedItem, SharedItemType};
 pub use storage_object::StorageObject;
 pub use storage_path::StoragePath;
+pub use upload::{
+    UploadChunk, UploadSession, UPLOAD_STATUS_ACTIVE, UPLOAD_STATUS_COMPLETED,
+    UPLOAD_STATUS_COMPLETING,
+};
 pub use user::{User, UserRole};
 pub use user_file::UserFile;

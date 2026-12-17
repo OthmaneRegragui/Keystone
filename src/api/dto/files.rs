@@ -86,6 +86,81 @@ pub struct UploadResponse {
     pub duplicate: bool,
 }
 
+// ── Chunked upload DTOs ──
+
+#[derive(Debug, Deserialize)]
+pub struct CreateUploadRequest {
+    /// Original file name (validated with the same rules as single uploads).
+    pub name: String,
+    /// Total file size in bytes.
+    pub size: i64,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub bucket: Option<String>,
+    #[serde(default)]
+    pub folder_id: Option<String>,
+    /// `rename` (default) | `reject` | `overwrite`.
+    #[serde(default)]
+    pub on_conflict: Option<String>,
+    /// Legacy boolean mirror of `on_conflict=overwrite`.
+    #[serde(default)]
+    pub overwrite: bool,
+    /// Optional client-requested chunk size in bytes (clamped by the server).
+    #[serde(default)]
+    pub chunk_size: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UploadSessionResponse {
+    pub id: Uuid,
+    pub name: String,
+    pub size: i64,
+    pub chunk_size: u64,
+    pub total_chunks: u32,
+    pub status: String,
+    /// Indices of chunks the server has already received.
+    pub received_chunks: Vec<u32>,
+    pub received_bytes: i64,
+    pub expires_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bucket_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<Uuid>,
+    /// Present once the session is completed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<FileDto>,
+    /// Present once the session is completed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duplicate: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UploadChunkResponse {
+    pub session_id: Uuid,
+    pub chunk_index: u32,
+    pub size: i64,
+    pub blake3_hash: String,
+    pub received_chunks: usize,
+    pub total_chunks: u32,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct CompleteUploadRequest {
+    /// Optional final name override (duplicate-dialog rename without
+    /// re-uploading any chunks).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Optional conflict-mode override: `rename` | `reject` | `overwrite`.
+    #[serde(default)]
+    pub on_conflict: Option<String>,
+    /// Legacy boolean mirror of `on_conflict=overwrite`.
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
 // ── Dashboard DTOs ──
 
 /// Aggregate stats and recent activity for the signed-in user's dashboard.

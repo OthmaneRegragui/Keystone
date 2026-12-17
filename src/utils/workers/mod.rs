@@ -8,6 +8,7 @@ pub mod preview;
 pub mod refcount;
 pub mod scheduler;
 pub mod stats;
+pub mod uploads;
 
 pub use metrics::{MetricsSnapshot, WorkerMetrics};
 pub use scheduler::WorkerScheduler;

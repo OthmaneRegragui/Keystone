@@ -109,6 +109,20 @@ impl StorageBackend for LocalFsBackend {
         Ok(())
     }
 
+    async fn put_from_path(&self, key: &str, source: &std::path::Path) -> AppResult<()> {
+        let path = self.resolve(key)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).await?;
+        }
+        fs::copy(source, &path).await.map_err(|e| {
+            AppError::Storage(format!(
+                "failed to copy staged upload to '{}': {e}",
+                path.display()
+            ))
+        })?;
+        Ok(())
+    }
+
     async fn get(&self, key: &str) -> AppResult<Option<Bytes>> {
         let path = self.resolve(key)?;
         match fs::read(&path).await {

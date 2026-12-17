@@ -131,13 +131,22 @@ impl Default for UpdateConfig {
     }
 }
 
+fn default_upload_chunk_size_mb() -> u64 {
+    24
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageConfig {
     pub backend: String,
     /// Comma-separated list of directories where files are stored.
     /// First path is the default. Example: "/mnt/disk1/storage,/mnt/disk2/storage"
     pub local_paths: Vec<String>,
+    /// Maximum total file size for uploads (single-request and chunked), in MB.
     pub max_upload_size_mb: u64,
+    /// Maximum and default chunk size (MB) for resumable chunked uploads.
+    /// Chunk requests stay well below reverse-proxy per-request limits.
+    #[serde(default = "default_upload_chunk_size_mb")]
+    pub upload_chunk_size_mb: u64,
 }
 
 impl Default for StorageConfig {
@@ -145,7 +154,8 @@ impl Default for StorageConfig {
         Self {
             backend: "local".to_string(),
             local_paths: vec!["./storage".to_string()],
-            max_upload_size_mb: 100,
+            max_upload_size_mb: 2048,
+            upload_chunk_size_mb: default_upload_chunk_size_mb(),
         }
     }
 }
@@ -157,6 +167,31 @@ impl StorageConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect()
+    }
+
+    /// Maximum total upload size in bytes.
+    pub fn max_upload_size_bytes(&self) -> u64 {
+        self.max_upload_size_mb.saturating_mul(1024 * 1024)
+    }
+
+    /// Configured maximum chunk size in bytes (at least 1 MiB).
+    pub fn upload_chunk_size_bytes(&self) -> u64 {
+        self.upload_chunk_size_mb
+            .max(1)
+            .saturating_mul(1024 * 1024)
+    }
+
+    /// Directory where in-progress uploads (single-request and chunk staging)
+    /// are kept until finalization. Placed under the first storage path so it
+    /// lives on the same mounted volume as stored files instead of the
+    /// container's writable layer.
+    pub fn upload_staging_root(&self) -> std::path::PathBuf {
+        match self.local_paths.first() {
+            Some(p) if !p.trim().is_empty() => {
+                std::path::PathBuf::from(p).join(".keystone-uploads")
+            }
+            _ => std::env::temp_dir().join("keystone-uploads"),
+        }
     }
 }
 
@@ -316,7 +351,8 @@ impl Settings {
             "storage": {
                 "backend": "local",
                 "local_paths": ["./storage"],
-                "max_upload_size_mb": 100
+                "max_upload_size_mb": 2048,
+                "upload_chunk_size_mb": 24
             },
             "update": {
                 "repo": "OthmaneRegragui/Keystone",
@@ -371,6 +407,27 @@ impl Settings {
         // The config crate may deserialize it as a single string, so we parse it
         if let Ok(raw) = std::env::var("STORAGE_LOCAL_PATHS") {
             settings.storage.local_paths = StorageConfig::parse_paths(&raw);
+        }
+
+        // Plain storage knobs (documented in .env.example); the
+        // KEYSTONE__STORAGE__* form wins when both are set.
+        if std::env::var_os("KEYSTONE__STORAGE__MAX_UPLOAD_SIZE_MB").is_none() {
+            if let Ok(raw) = std::env::var("STORAGE_MAX_UPLOAD_SIZE_MB") {
+                if let Ok(value) = raw.trim().parse::<u64>() {
+                    if value > 0 {
+                        settings.storage.max_upload_size_mb = value;
+                    }
+                }
+            }
+        }
+        if std::env::var_os("KEYSTONE__STORAGE__UPLOAD_CHUNK_SIZE_MB").is_none() {
+            if let Ok(raw) = std::env::var("STORAGE_UPLOAD_CHUNK_SIZE_MB") {
+                if let Ok(value) = raw.trim().parse::<u64>() {
+                    if value > 0 {
+                        settings.storage.upload_chunk_size_mb = value;
+                    }
+                }
+            }
         }
 
         // Handle the plain ENCRYPTION_TOKEN env var (same convention as

@@ -275,6 +275,18 @@ impl FtpConn {
         }
     }
 
+    async fn upload_path(
+        &mut self,
+        remote: &str,
+        path: &std::path::Path,
+        size: u64,
+    ) -> AppResult<()> {
+        match self {
+            FtpConn::Plain(s) => ftp_upload_path(s, remote, path, size).await,
+            FtpConn::Secure(s) => ftp_upload_path(s, remote, path, size).await,
+        }
+    }
+
     async fn download(&mut self, remote: &str) -> AppResult<Option<Bytes>> {
         match self {
             FtpConn::Plain(s) => ftp_download(s, remote).await,
@@ -364,34 +376,86 @@ where
         .finish()
         .await
         .map_err(|e| AppError::Storage(format!("FTP upload of '{remote}' failed: {e}")))?;
+    verify_remote_upload(stream, remote, data.len() as u64).await
+}
 
-    // `finish()` only reports that the data connection closed cleanly. Shared
-    // hosts (InfinityFree/IFastNet among them) answer STOR with 226 and then
-    // silently discard data written outside the account's web root, so ask the
-    // server for the size it actually kept. A definitive "not found" means the
-    // upload was dropped; servers without SIZE support cannot be verified and
-    // are trusted as before.
+/// Stream a staged local file to the FTP server without buffering the whole
+/// upload in memory.
+async fn ftp_upload_path<T>(
+    stream: &mut ImplAsyncFtpStream<T>,
+    remote: &str,
+    path: &std::path::Path,
+    size: u64,
+) -> AppResult<()>
+where
+    T: TokioTlsStream + Send,
+{
+    ensure_remote_dirs(stream, remote).await;
+    let mut file = tokio::fs::File::open(path).await.map_err(|e| {
+        AppError::Storage(format!(
+            "failed to open staged upload '{}': {e}",
+            path.display()
+        ))
+    })?;
+    let mut data_stream = stream
+        .put_with_stream(remote)
+        .await
+        .map_err(|e| AppError::Storage(format!("FTP STOR '{remote}' failed: {e}")))?;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buf)
+            .await
+            .map_err(|e| AppError::Storage(format!("failed to read staged upload: {e}")))?;
+        if read == 0 {
+            break;
+        }
+        data_stream
+            .write_all(&buf[..read])
+            .await
+            .map_err(|e| AppError::Storage(format!("FTP upload of '{remote}' failed: {e}")))?;
+    }
+    data_stream
+        .finish()
+        .await
+        .map_err(|e| AppError::Storage(format!("FTP upload of '{remote}' failed: {e}")))?;
+    verify_remote_upload(stream, remote, size).await
+}
+
+/// `finish()` only reports that the data connection closed cleanly. Shared
+/// hosts (InfinityFree/IFastNet among them) answer STOR with 226 and then
+/// silently discard data written outside the account's web root, so ask the
+/// server for the size it actually kept. A definitive "not found" means the
+/// upload was dropped; servers without SIZE support cannot be verified and
+/// are trusted as before.
+async fn verify_remote_upload<T>(
+    stream: &mut ImplAsyncFtpStream<T>,
+    remote: &str,
+    expected: u64,
+) -> AppResult<()>
+where
+    T: TokioTlsStream + Send,
+{
     match stream.size(remote).await {
-        Ok(size) if size == data.len() => {
+        Ok(size) if size as u64 == expected => {
             tracing::debug!(remote = %format!("/{remote}"), size, "FTP upload verified via SIZE");
             Ok(())
         }
         Ok(size) => {
             tracing::warn!(
                 remote = %format!("/{remote}"),
-                sent = data.len(),
+                sent = expected,
                 stored = size,
                 "FTP server kept a different number of bytes than were sent"
             );
             Err(AppError::Storage(format!(
-                "FTP upload of '{remote}' stored {size} of {} bytes",
-                data.len()
+                "FTP upload of '{remote}' stored {size} of {expected} bytes"
             )))
         }
         Err(e) if is_not_found(&e) => {
             tracing::error!(
                 remote = %format!("/{remote}"),
-                bytes = data.len(),
+                bytes = expected,
                 "FTP server acknowledged the upload but the file does not exist afterwards"
             );
             Err(AppError::Storage(format!(
@@ -618,6 +682,59 @@ impl StorageBackend for FtpBackend {
             server = %self.config.addr(),
             remote = %format!("/{}", remote),
             bytes = body.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "FTP upload stored"
+        );
+        Ok(())
+    }
+
+    async fn put_from_path(&self, key: &str, path: &std::path::Path) -> AppResult<()> {
+        let remote = self.remote_path(key)?;
+        let size = tokio::fs::metadata(path)
+            .await
+            .map_err(|e| {
+                AppError::Storage(format!(
+                    "failed to stat staged upload '{}': {e}",
+                    path.display()
+                ))
+            })?
+            .len();
+        let started = std::time::Instant::now();
+        tracing::info!(
+            server = %self.config.addr(),
+            remote = %format!("/{}", remote),
+            bytes = size,
+            "FTP upload starting"
+        );
+
+        // 1. Always stage locally first: this is the write that never loses data.
+        self.local.put_from_path(key, path).await?;
+
+        // 2. Stream the staged file to the FTP server. On failure the local
+        //    staged copy is kept so the object is retryable and downloadable.
+        let mut conn = self.open().await?;
+        let upload = conn.upload_path(&remote, path, size).await;
+        conn.quit().await;
+        if let Err(error) = upload {
+            tracing::error!(
+                server = %self.config.addr(),
+                remote = %format!("/{}", remote),
+                bytes = size,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                %error,
+                "FTP upload failed; the local staged copy was kept"
+            );
+            return Err(error);
+        }
+
+        // 3. Optionally drop the local copy once it is safely on the server.
+        if self.delete_local_after_upload {
+            self.local.delete(key).await?;
+        }
+        tracing::info!(
+            server = %self.config.addr(),
+            remote = %format!("/{}", remote),
+            bytes = size,
             elapsed_ms = started.elapsed().as_millis() as u64,
             "FTP upload stored"
         );

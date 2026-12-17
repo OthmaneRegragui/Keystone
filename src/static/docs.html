@@ -244,7 +244,7 @@ docker exec keystone-postgres psql -U keystone -d keystone -c "SELECT version();
                             <li><code>POSTGRES_*</code> — bare-metal DB URL is derived from them; compose wires the server to the <code>postgres</code> container automatically (override with <code>DATABASE_URL</code>/<code>KEYSTONE__DATABASE__URL</code>)</li>
                             <li><code>JWT_SECRET</code>, <code>JWT_EXPIRY_MINUTES</code>, <code>REFRESH_EXPIRY_DAYS</code></li>
                             <li><code>ENCRYPTION_TOKEN</code> — encrypts FTP passwords and the captcha secret key at rest; must be stable across restarts, rotating it invalidates previously-encrypted values</li>
-                            <li><code>STORAGE_LOCAL_PATHS</code> (comma-separated; first is default), <code>STORAGE_MAX_UPLOAD_SIZE_MB</code></li>
+                            <li><code>STORAGE_LOCAL_PATHS</code> (comma-separated; first is default), <code>STORAGE_MAX_UPLOAD_SIZE_MB</code> (max total file size, default 2048), <code>STORAGE_UPLOAD_CHUNK_SIZE_MB</code> (chunk size for resumable uploads, default 24)</li>
                             <li><code>DATA_HOST_PATH</code> — where storage lives <em>on the host</em>: empty = <code>storagedata</code> volume, <code>./data</code> = a folder in this project, or any absolute host path (see Storage Layout above)</li>
                             <li><code>WORKER_*_INTERVAL_SECS</code> — GC, integrity verification, stats cadence</li>
                             <li><code>CORS_ALLOWED_ORIGINS</code></li>
@@ -284,6 +284,11 @@ docker exec keystone-postgres psql -U keystone -d keystone -c "SELECT version();
                                     <tr><td class="py-2 pr-4 font-mono text-xs text-rose-600">DELETE</td><td class="py-2 pr-4 font-mono text-xs">/api/api-keys/:id</td><td class="py-2">Permanently delete one of your own API keys</td></tr>
                                     <tr><td class="py-2 pr-4 font-mono text-xs text-sky-600">GET</td><td class="py-2 pr-4 font-mono text-xs">/api/buckets</td><td class="py-2">Buckets the caller can access</td></tr>
                                     <tr><td class="py-2 pr-4 font-mono text-xs text-emerald-600">POST</td><td class="py-2 pr-4 font-mono text-xs">/api/files</td><td class="py-2">Upload file (multipart)</td></tr>
+                                    <tr><td class="py-2 pr-4 font-mono text-xs text-emerald-600">POST</td><td class="py-2 pr-4 font-mono text-xs">/api/files/uploads</td><td class="py-2">Create a resumable chunked-upload session</td></tr>
+                                    <tr><td class="py-2 pr-4 font-mono text-xs text-amber-600">PUT</td><td class="py-2 pr-4 font-mono text-xs">/api/files/uploads/:id/chunks/:index</td><td class="py-2">Upload one raw chunk (separate request per chunk)</td></tr>
+                                    <tr><td class="py-2 pr-4 font-mono text-xs text-sky-600">GET</td><td class="py-2 pr-4 font-mono text-xs">/api/files/uploads/:id</td><td class="py-2">Session status / received chunks (resume)</td></tr>
+                                    <tr><td class="py-2 pr-4 font-mono text-xs text-emerald-600">POST</td><td class="py-2 pr-4 font-mono text-xs">/api/files/uploads/:id/complete</td><td class="py-2">Assemble and finalize; optional <code>{ "name", "on_conflict" }</code> overrides</td></tr>
+                                    <tr><td class="py-2 pr-4 font-mono text-xs text-rose-600">DELETE</td><td class="py-2 pr-4 font-mono text-xs">/api/files/uploads/:id</td><td class="py-2">Cancel session and delete staged chunks</td></tr>
                                     <tr><td class="py-2 pr-4 font-mono text-xs text-sky-600">GET</td><td class="py-2 pr-4 font-mono text-xs">/api/files?bucket=&amp;folder_id=&amp;page=</td><td class="py-2">List files (paginated)</td></tr>
                                     <tr><td class="py-2 pr-4 font-mono text-xs text-emerald-600">POST</td><td class="py-2 pr-4 font-mono text-xs">/api/files/batch-move</td><td class="py-2">Move multiple files at once</td></tr>
                                     <tr><td class="py-2 pr-4 font-mono text-xs text-emerald-600">POST</td><td class="py-2 pr-4 font-mono text-xs">/api/files/batch-copy</td><td class="py-2">Copy multiple files at once</td></tr>
@@ -310,6 +315,7 @@ docker exec keystone-postgres psql -U keystone -d keystone -c "SELECT version();
                             </table>
                         </div>
 
+                        <p class="mt-4"><span class="font-medium text-gray-900">Large files / chunked uploads:</span> the file manager automatically switches to resumable chunked uploads above 64 MB, so individual requests stay below reverse-proxy limits such as Cloudflare Tunnel's ~100 MB per request. Chunks are staged on disk under the first storage path (<code>.keystone-uploads/</code>), sessions expire after 24 hours of inactivity, and completion applies the same permissions, quotas, deduplication, native-layout, FTP and bot rules as <code>POST /api/files</code>. The same routes are available under <code>/api/bot/files/uploads*</code>. Tune <code>STORAGE_MAX_UPLOAD_SIZE_MB</code> (total size) and <code>STORAGE_UPLOAD_CHUNK_SIZE_MB</code> (per-request chunk size, default 24).</p>
                         <p class="mt-4">Quick check that the server is healthy:</p>
 <pre><code>curl -s http://localhost:3000/api/health/ready</code></pre>
                     </div>

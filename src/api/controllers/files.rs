@@ -1,3 +1,4 @@
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -13,7 +14,7 @@ use crate::db::repos::{
     FolderRepository, PreviewRepository, ShareRepository, StorageObjectRepository,
     UserFileRepository, UserRepository,
 };
-use crate::utils::hashing::blake3::hash_bytes;
+use crate::utils::hashing::blake3::{hash_bytes, Blake3Hasher};
 use crate::utils::names::validate_component_name;
 use serde::Deserialize;
 use uuid::Uuid;
@@ -79,7 +80,7 @@ async fn read_field_text(field: &mut axum::extract::multipart::Field<'_>) -> App
 /// Keep only header-safe, non-empty MIME strings (no CR/LF or other control
 /// characters, capped length) so a stored value can never poison a response
 /// header when the file is downloaded.
-fn sanitize_mime_type(mime: String) -> Option<String> {
+pub(crate) fn sanitize_mime_type(mime: String) -> Option<String> {
     let trimmed = mime.trim().to_string();
     if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(|c| c.is_control()) {
         return None;
@@ -170,7 +171,7 @@ fn guess_mime_type(filename: &str) -> Option<String> {
 /// Resolve the MIME type to store for an uploaded file: use the client-provided
 /// Content-Type unless it is missing or generic, then fall back to a filename
 /// extension guess.
-fn resolve_mime_type(client_mime: Option<String>, filename: Option<&str>) -> Option<String> {
+pub(crate) fn resolve_mime_type(client_mime: Option<String>, filename: Option<&str>) -> Option<String> {
     let generic = client_mime
         .as_deref()
         .map(|m| {
@@ -185,7 +186,7 @@ fn resolve_mime_type(client_mime: Option<String>, filename: Option<&str>) -> Opt
 }
 
 /// Fetch the buckets accessible to a user, failing closed on DB errors.
-async fn accessible_buckets(state: &AppState, user_id: Uuid) -> AppResult<Vec<AccessibleBucket>> {
+pub(crate) async fn accessible_buckets(state: &AppState, user_id: Uuid) -> AppResult<Vec<AccessibleBucket>> {
     Ok(BucketRepository::list_accessible_to_user(
         state.db.pool(),
         &user_id.to_string(),
@@ -583,7 +584,7 @@ async fn sync_native_location(
 /// every descendant) is reachable when the bot's path rules cover the path;
 /// unrestricted bots always pass. Prefix matching replaces the old ancestor
 /// walk — an allow rule on `/a` covers `/a/b/c`.
-async fn require_bot_folder_access_ancestors(
+pub(crate) async fn require_bot_folder_access_ancestors(
     state: &AppState,
     auth: &AuthUser,
     folder: &crate::models::UserFolder,
@@ -644,14 +645,32 @@ async fn require_bot_file_access(
 }
 
 /// What to do when an upload targets a path that already holds a file.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ConflictMode {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ConflictMode {
     /// Keep both: pick `<stem> (2)<ext>`, `<stem> (3)<ext>`, ... (API default).
     Rename,
     /// Fail with 409 FILE_ALREADY_EXISTS so the caller can prompt the user.
     Reject,
     /// Replace the existing file in place.
     Overwrite,
+}
+
+impl ConflictMode {
+    pub(crate) fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "reject" | "ask" => ConflictMode::Reject,
+            "overwrite" | "replace" => ConflictMode::Overwrite,
+            _ => ConflictMode::Rename,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            ConflictMode::Rename => "rename",
+            ConflictMode::Reject => "reject",
+            ConflictMode::Overwrite => "overwrite",
+        }
+    }
 }
 
 /// Split `name` into (stem, extension), treating a leading dot as part of the
@@ -700,126 +719,111 @@ async fn next_upload_name(
     }
 }
 
-/// Upload a file. Content-addressed deduplication is applied:
-/// - If the same content (blake3 hash) already exists on the backend, only a new
-///   user_files entry is created (no duplicate blob stored).
-/// - Each user gets their own original_name and mime_type for the same content.
-pub async fn upload(
-    State(state): State<Arc<AppState>>,
-    auth_user: AuthUser,
-    mut multipart: Multipart,
-) -> AppResult<Json<UploadResponse>> {
-    auth_user.require_scope("files:write")?;
-    auth_user.require_bot_capability(BotCapability::Upload)?;
+/// A staged local file ready to be finalized into a stored user file.
+pub(crate) struct FinalizeUploadInput<'a> {
+    pub staged_path: &'a FsPath,
+    pub hash: String,
+    pub size: u64,
+    pub original_name: String,
+    pub mime_type: Option<String>,
+    pub bucket_name: Option<String>,
+    pub folder_id: Option<Uuid>,
+    pub conflict_mode: ConflictMode,
+}
 
-    // Enforce the configured upload size limit while streaming the body — the
-    // file payload is never buffered beyond this bound, so a client cannot
-    // exhaust server memory before the limit is applied.
-    let max_bytes = (state.config.storage.max_upload_size_mb * 1024 * 1024) as usize;
+/// Removes a staged temporary file when the request ends, unless disarmed.
+struct StagedFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
 
-    let mut original_name: Option<String> = None;
-    let mut mime_type: Option<String> = None;
-    let mut data: Option<bytes::Bytes> = None;
-    let mut bucket_name: Option<String> = None;
-    let mut folder_id: Option<String> = None;
-    let mut conflict_mode = ConflictMode::Rename;
-    let mut overwrite_flag = false;
-    let mut field_count = 0usize;
+impl StagedFileGuard {
+    fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            armed: true,
+        }
+    }
+}
 
-    while let Some(mut field) = multipart
-        .next_field()
+impl Drop for StagedFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Stream a multipart field into a local file while hashing it. Enforces the
+/// byte cap as chunks arrive so a large payload is never buffered in memory.
+async fn stream_field_to_file(
+    field: &mut axum::extract::multipart::Field<'_>,
+    path: &FsPath,
+    max_bytes: u64,
+) -> AppResult<(u64, String)> {
+    use tokio::io::AsyncWriteExt;
+
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(|e| {
+            AppError::Storage(format!("failed to create upload staging directory: {e}"))
+        })?;
+    }
+    let mut file = tokio::fs::File::create(path)
         .await
-        .map_err(|e| AppError::BadRequest(format!("failed to read multipart: {e}")))?
-    {
-        field_count += 1;
-        if field_count > MAX_MULTIPART_FIELDS {
-            return Err(AppError::BadRequest(format!(
-                "too many multipart fields (maximum {MAX_MULTIPART_FIELDS})"
-            )));
-        }
-
-        let name = field.name().unwrap_or_default().to_string();
-        match name.as_str() {
-            "file" => {
-                if data.is_some() {
-                    return Err(AppError::BadRequest(
-                        "duplicate 'file' field in multipart upload".into(),
-                    ));
+        .map_err(|e| AppError::Storage(format!("failed to create staged upload: {e}")))?;
+    let mut hasher = Blake3Hasher::new();
+    let mut written: u64 = 0;
+    loop {
+        match field.chunk().await {
+            Ok(Some(chunk)) => {
+                written = written.saturating_add(chunk.len() as u64);
+                if written > max_bytes {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(path).await;
+                    return Err(AppError::BadRequest(format!(
+                        "field exceeds maximum allowed size ({} bytes)",
+                        max_bytes
+                    )));
                 }
-                original_name = field.file_name().map(|s| s.to_string());
-                mime_type = resolve_mime_type(
-                    field.content_type().and_then(|s| sanitize_mime_type(s.to_string())),
-                    field.file_name(),
-                );
-                data = Some(read_field_bytes(&mut field, max_bytes).await?);
+                hasher.update(&chunk);
+                file.write_all(&chunk).await.map_err(|e| {
+                    AppError::Storage(format!("failed to write staged upload: {e}"))
+                })?;
             }
-            "bucket" => {
-                let val = read_field_text(&mut field).await?;
-                if !val.is_empty() {
-                    bucket_name = Some(val);
-                }
+            Ok(None) => break,
+            Err(e) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(path).await;
+                return Err(AppError::BadRequest(format!("failed to read field: {e}")));
             }
-            "folder_id" => {
-                let val = read_field_text(&mut field).await?;
-                if !val.is_empty() {
-                    folder_id = Some(val);
-                }
-            }
-            "overwrite" => {
-                let val = read_field_text(&mut field).await?;
-                if val == "true" {
-                    overwrite_flag = true;
-                }
-            }
-            "on_conflict" => {
-                // `rename` (default) keeps both files, `reject` returns 409 so
-                // an interactive client can prompt, `overwrite` replaces.
-                conflict_mode = match read_field_text(&mut field)
-                    .await?
-                    .trim()
-                    .to_ascii_lowercase()
-                    .as_str()
-                {
-                    "reject" | "ask" => ConflictMode::Reject,
-                    "overwrite" | "replace" => ConflictMode::Overwrite,
-                    _ => ConflictMode::Rename,
-                };
-            }
-            _ => {} // unknown fields are ignored for forward compatibility
         }
     }
+    file.flush()
+        .await
+        .map_err(|e| AppError::Storage(format!("failed to flush staged upload: {e}")))?;
+    Ok((written, hasher.finalize()))
+}
 
-    // The legacy boolean wins regardless of field order.
-    if overwrite_flag {
-        conflict_mode = ConflictMode::Overwrite;
-    }
+/// Resolve the target bucket and folder for an upload, enforcing bucket upload
+/// permissions and the bot's bucket/folder allow-lists. Shared by the
+/// single-request upload path and chunked-upload session creation.
+pub(crate) struct ResolvedUploadTarget {
+    pub backend_name: String,
+    pub resolved_folder_id: Option<Uuid>,
+}
 
-    let mut original_name = original_name
-        .ok_or_else(|| AppError::BadRequest("missing filename".into()))?;
-    original_name = original_name.trim().to_string();
-    validate_component_name(&original_name)
-        .map_err(|e| AppError::BadRequest(format!("invalid file name: {e}")))?;
-    let data = data
-        .ok_or_else(|| AppError::BadRequest("no file data provided".into()))?;
-
-    if data.is_empty() {
-        return Err(AppError::BadRequest("empty file".into()));
-    }
-
-    let user = UserRepository::find_by_id(state.db.pool(), auth_user.user_id)
-        .await?
-        .ok_or_else(|| AppError::Unauthorized("user not found".into()))?;
-
-    if !user.has_storage_available(data.len() as i64) {
-        return Err(AppError::BadRequest("storage quota exceeded".into()));
-    }
-
+pub(crate) async fn resolve_upload_target(
+    state: &AppState,
+    auth_user: &AuthUser,
+    bucket_name: Option<&str>,
+    folder_id: Option<Uuid>,
+) -> AppResult<ResolvedUploadTarget> {
     // Resolve the target bucket. Fails closed (Forbidden) when the user has no
     // access or upload permission for it.
-    let accessible = accessible_buckets(&state, auth_user.user_id).await?;
-    let backend_name = if let Some(ref bucket) = bucket_name {
-        match accessible.iter().find(|b| &b.name == bucket) {
-            Some(b) if b.can_upload => bucket.clone(),
+    let accessible = accessible_buckets(state, auth_user.user_id).await?;
+    let backend_name = if let Some(bucket) = bucket_name {
+        match accessible.iter().find(|b| b.name == bucket) {
+            Some(b) if b.can_upload => bucket.to_string(),
             Some(_) => {
                 return Err(AppError::Forbidden(format!(
                     "upload not permitted for bucket '{}'",
@@ -849,21 +853,11 @@ pub async fn upload(
     // explicitly requested (the default-pick above must respect the allow-list).
     auth_user.require_bot_bucket(&backend_name)?;
 
-    let backend = {
-        let storage = state.storage.read().await;
-        storage.get(&backend_name).ok_or_else(|| {
-            AppError::Internal(format!("storage backend '{}' not found", backend_name))
-        })?
-    };
-
-    // Validate folder_id if provided *before* writing anything: the native
-    // layout derives the on-disk path from the folder chain, so the folder must
-    // be resolved first. It must belong to the user and to the bucket the file
-    // is actually being stored in (backend_name), so a file can never end up
-    // "inside" a folder that belongs to a different bucket.
-    let resolved_folder_id = if let Some(ref fid) = folder_id {
-        let uuid = Uuid::parse_str(fid)
-            .map_err(|_| AppError::BadRequest("invalid folder_id".into()))?;
+    // Validate folder_id before writing anything: the native layout derives the
+    // on-disk path from the folder chain, so the folder must be resolved first.
+    // It must belong to the user and to the bucket the file is actually being
+    // stored in (backend_name).
+    let resolved_folder_id = if let Some(uuid) = folder_id {
         let folder = FolderRepository::find_by_user_and_id(state.db.pool(), auth_user.user_id, uuid)
             .await?
             .ok_or_else(|| AppError::NotFound("folder not found".into()))?;
@@ -873,7 +867,7 @@ pub async fn upload(
                 folder.name, backend_name
             )));
         }
-        require_bot_folder_access_ancestors(&state, &auth_user, &folder).await?;
+        require_bot_folder_access_ancestors(state, auth_user, &folder).await?;
         Some(uuid)
     } else {
         None
@@ -891,14 +885,78 @@ pub async fn upload(
         }
     }
 
+    Ok(ResolvedUploadTarget {
+        backend_name,
+        resolved_folder_id,
+    })
+}
+
+/// Finalize a staged upload into the bucket and create the user's file link.
+///
+/// Shared by the single-request `POST /api/files` path and chunked-upload
+/// completion. The staged file is copied/streamed to the backend via
+/// `put_from_path`, so the full payload is never loaded into memory here.
+/// Content-addressed deduplication is applied for blake3 buckets:
+/// - If the same content (blake3 hash) already exists on the backend, only a new
+///   user_files entry is created (no duplicate blob stored).
+/// - Each user gets their own original_name and mime_type for the same content.
+pub(crate) async fn finalize_upload(
+    state: &AppState,
+    auth_user: &AuthUser,
+    input: FinalizeUploadInput<'_>,
+) -> AppResult<UploadResponse> {
+    let FinalizeUploadInput {
+        staged_path,
+        hash,
+        size,
+        original_name,
+        mime_type,
+        bucket_name,
+        folder_id,
+        conflict_mode,
+    } = input;
+
+    let mut original_name = original_name.trim().to_string();
+    validate_component_name(&original_name)
+        .map_err(|e| AppError::BadRequest(format!("invalid file name: {e}")))?;
+
+    if size == 0 {
+        return Err(AppError::BadRequest("empty file".into()));
+    }
+    let size_i64 = i64::try_from(size)
+        .map_err(|_| AppError::BadRequest("file exceeds maximum supported size".into()))?;
+
+    let user = UserRepository::find_by_id(state.db.pool(), auth_user.user_id)
+        .await?
+        .ok_or_else(|| AppError::Unauthorized("user not found".into()))?;
+
+    if !user.has_storage_available(size_i64) {
+        return Err(AppError::BadRequest("storage quota exceeded".into()));
+    }
+
+    let target = resolve_upload_target(
+        state,
+        auth_user,
+        bucket_name.as_deref(),
+        folder_id,
+    )
+    .await?;
+    let backend_name = target.backend_name;
+    let resolved_folder_id = target.resolved_folder_id;
+
+    let backend = {
+        let storage = state.storage.read().await;
+        storage.get(&backend_name).ok_or_else(|| {
+            AppError::Internal(format!("storage backend '{}' not found", backend_name))
+        })?
+    };
+
     // The physical layout is a property of the bucket. Native buckets mirror the
     // file manager on disk and never deduplicate.
     let bucket = BucketRepository::find_by_name(state.db.pool(), &backend_name)
         .await?
         .ok_or_else(|| AppError::Internal(format!("bucket '{}' not found", backend_name)))?;
     let native_layout = !bucket.uses_blake3();
-
-    let hash = hash_bytes(&data).await;
 
     // Folder chain (root → leaf) is needed to build the native storage key.
     let folder_names: Vec<String> = match resolved_folder_id {
@@ -961,7 +1019,7 @@ pub async fn upload(
                     if stale || conflict_mode == ConflictMode::Overwrite {
                         // Overwrite the blob in place and refresh its owning row.
                         backend
-                            .put(&key, data.clone())
+                            .put_from_path(&key, staged_path)
                             .await
                             .map_err(|e| AppError::Storage(e.to_string()))?;
                         FileRepository::update_content(
@@ -970,7 +1028,7 @@ pub async fn upload(
                             &hash,
                             &original_name,
                             mime_type.as_deref(),
-                            data.len() as i64,
+                            size_i64,
                         )
                         .await?;
                         let file = FileRepository::find_by_id(state.db.pool(), obj.file_id)
@@ -1023,7 +1081,7 @@ pub async fn upload(
                         continue;
                     }
                     backend
-                        .put(&key, data.clone())
+                        .put_from_path(&key, staged_path)
                         .await
                         .map_err(|e| AppError::Storage(e.to_string()))?;
 
@@ -1031,7 +1089,7 @@ pub async fn upload(
                         hash.clone(),
                         original_name.clone(),
                         mime_type.clone(),
-                        data.len() as i64,
+                        size_i64,
                     );
                     let file = FileRepository::create_native(state.db.pool(), record).await?;
 
@@ -1059,7 +1117,7 @@ pub async fn upload(
         } else {
             // New (to us) content - store the blob and create the physical record.
             backend
-                .put(&key, data.clone())
+                .put_from_path(&key, staged_path)
                 .await
                 .map_err(|e| AppError::Storage(e.to_string()))?;
 
@@ -1067,7 +1125,7 @@ pub async fn upload(
                 hash.clone(),
                 key.clone(),
                 mime_type.clone(),
-                data.len() as i64,
+                size_i64,
             );
             let record_id = record.id;
             let file = FileRepository::create(state.db.pool(), record).await?;
@@ -1148,12 +1206,12 @@ pub async fn upload(
                         AppError::Internal("user_file not found after update".to_string())
                     })?;
 
-                charge_bot_upload(&state, &auth_user, data.len() as i64).await?;
+                charge_bot_upload(state, auth_user, size_i64).await?;
 
-                return Ok(Json(UploadResponse {
+                return Ok(UploadResponse {
                     file: file_dto_from_user_file(&user_file, &file),
                     duplicate: true,
-                }));
+                });
             }
         }
     }
@@ -1161,6 +1219,7 @@ pub async fn upload(
     // A new user_files reference will be created below (fresh row or restore of
     // a soft-deleted one), so enforce the bucket's per-user storage limit now.
     // `user_storage_limit` 0 means unlimited.
+    let accessible = accessible_buckets(state, auth_user.user_id).await?;
     if let Some(acl) = accessible.iter().find(|b| b.name == backend_name) {
         let bucket_used = UserFileRepository::sum_active_size_by_user_and_bucket(
             state.db.pool(),
@@ -1168,9 +1227,9 @@ pub async fn upload(
             &backend_name,
         )
         .await?;
-        if !bucket_limit_allows(acl, bucket_used, data.len() as i64) {
+        if !bucket_limit_allows(acl, bucket_used, size_i64) {
             if existing_physical.is_none() {
-                discard_unlinked_blob(&state, file.id).await;
+                discard_unlinked_blob(state, file.id).await;
             }
             return Err(AppError::BadRequest(format!(
                 "bucket '{}' storage limit exceeded (limit: {} bytes)",
@@ -1181,11 +1240,9 @@ pub async fn upload(
 
     // Charge quota atomically BEFORE creating user_files/ref_count so we don't
     // leave stored files uncharged on failure (prevents disk exhaustion).
-    if !UserRepository::charge_storage(state.db.pool(), auth_user.user_id, data.len() as i64)
-        .await?
-    {
+    if !UserRepository::charge_storage(state.db.pool(), auth_user.user_id, size_i64).await? {
         if existing_physical.is_none() {
-            discard_unlinked_blob(&state, file.id).await;
+            discard_unlinked_blob(state, file.id).await;
         }
         return Err(AppError::BadRequest("storage quota exceeded".into()));
     }
@@ -1194,12 +1251,8 @@ pub async fn upload(
     // ref_count may be incremented (dedup path).
     if let Some(ref existing) = existing_physical {
         if let Err(e) = FileRepository::update_ref_count(state.db.pool(), existing.id, 1).await {
-            let _ = UserRepository::release_storage(
-                state.db.pool(),
-                auth_user.user_id,
-                data.len() as i64,
-            )
-            .await;
+            let _ =
+                UserRepository::release_storage(state.db.pool(), auth_user.user_id, size_i64).await;
             return Err(e);
         }
     }
@@ -1256,12 +1309,8 @@ pub async fn upload(
     let user_file = match user_file_res {
         Ok(uf) => uf,
         Err(e) => {
-            let _ = UserRepository::release_storage(
-                state.db.pool(),
-                auth_user.user_id,
-                data.len() as i64,
-            )
-            .await;
+            let _ = UserRepository::release_storage(state.db.pool(), auth_user.user_id, size_i64)
+                .await;
             if let Some(ref existing) = existing_physical {
                 let _ = FileRepository::update_ref_count(state.db.pool(), existing.id, -1).await;
             }
@@ -1281,8 +1330,8 @@ pub async fn upload(
         }
     };
 
-    if let Err(e) = charge_bot_upload(&state, &auth_user, data.len() as i64).await {
-        let _ = UserRepository::release_storage(state.db.pool(), auth_user.user_id, data.len() as i64).await;
+    if let Err(e) = charge_bot_upload(state, auth_user, size_i64).await {
+        let _ = UserRepository::release_storage(state.db.pool(), auth_user.user_id, size_i64).await;
         if let Some(ref existing) = existing_physical {
             let _ = FileRepository::update_ref_count(state.db.pool(), existing.id, -1).await;
         } else {
@@ -1299,10 +1348,140 @@ pub async fn upload(
         return Err(e);
     }
 
-    Ok(Json(UploadResponse {
+    Ok(UploadResponse {
         file: file_dto_from_user_file(&user_file, &file),
         duplicate,
-    }))
+    })
+}
+
+/// Upload a file in a single request. Small files use this endpoint; large
+/// files should use the resumable chunked-upload endpoints under
+/// `/api/files/uploads`. The multipart payload is streamed to a staging file
+/// and then handed to [`finalize_upload`].
+pub async fn upload(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthUser,
+    mut multipart: Multipart,
+) -> AppResult<Json<UploadResponse>> {
+    auth_user.require_scope("files:write")?;
+    auth_user.require_bot_capability(BotCapability::Upload)?;
+
+    // Enforce the configured upload size limit while streaming the body — the
+    // file payload is never buffered in memory, so a client cannot exhaust
+    // server memory before the limit is applied.
+    let max_bytes = state.config.storage.max_upload_size_bytes();
+
+    let mut original_name: Option<String> = None;
+    let mut mime_type: Option<String> = None;
+    let mut staged_guard: Option<StagedFileGuard> = None;
+    let mut staged_size: Option<u64> = None;
+    let mut staged_hash: Option<String> = None;
+    let mut bucket_name: Option<String> = None;
+    let mut folder_id: Option<String> = None;
+    let mut conflict_mode = ConflictMode::Rename;
+    let mut overwrite_flag = false;
+    let mut field_count = 0usize;
+
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("failed to read multipart: {e}")))?
+    {
+        field_count += 1;
+        if field_count > MAX_MULTIPART_FIELDS {
+            return Err(AppError::BadRequest(format!(
+                "too many multipart fields (maximum {MAX_MULTIPART_FIELDS})"
+            )));
+        }
+
+        let name = field.name().unwrap_or_default().to_string();
+        match name.as_str() {
+            "file" => {
+                if staged_guard.is_some() {
+                    return Err(AppError::BadRequest(
+                        "duplicate 'file' field in multipart upload".into(),
+                    ));
+                }
+                original_name = field.file_name().map(|s| s.to_string());
+                mime_type = resolve_mime_type(
+                    field.content_type().and_then(|s| sanitize_mime_type(s.to_string())),
+                    field.file_name(),
+                );
+                let staging_root = state.config.storage.upload_staging_root();
+                let path = staging_root.join(format!("single-{}.part", Uuid::new_v4()));
+                let guard = StagedFileGuard::new(&path);
+                let (size, hash) = stream_field_to_file(&mut field, &path, max_bytes).await?;
+                staged_guard = Some(guard);
+                staged_size = Some(size);
+                staged_hash = Some(hash);
+            }
+            "bucket" => {
+                let val = read_field_text(&mut field).await?;
+                if !val.is_empty() {
+                    bucket_name = Some(val);
+                }
+            }
+            "folder_id" => {
+                let val = read_field_text(&mut field).await?;
+                if !val.is_empty() {
+                    folder_id = Some(val);
+                }
+            }
+            "overwrite" => {
+                let val = read_field_text(&mut field).await?;
+                if val == "true" {
+                    overwrite_flag = true;
+                }
+            }
+            "on_conflict" => {
+                // `rename` (default) keeps both files, `reject` returns 409 so
+                // an interactive client can prompt, `overwrite` replaces.
+                let val = read_field_text(&mut field).await?;
+                conflict_mode = ConflictMode::parse(&val);
+            }
+            _ => {} // unknown fields are ignored for forward compatibility
+        }
+    }
+
+    // The legacy boolean wins regardless of field order.
+    if overwrite_flag {
+        conflict_mode = ConflictMode::Overwrite;
+    }
+
+    let original_name = original_name
+        .ok_or_else(|| AppError::BadRequest("missing filename".into()))?;
+    let guard = staged_guard
+        .as_ref()
+        .ok_or_else(|| AppError::BadRequest("no file data provided".into()))?;
+    let size = staged_size.unwrap_or(0);
+    if size == 0 {
+        return Err(AppError::BadRequest("empty file".into()));
+    }
+    let folder_uuid = match folder_id.as_deref() {
+        Some(fid) => Some(
+            Uuid::parse_str(fid)
+                .map_err(|_| AppError::BadRequest("invalid folder_id".into()))?,
+        ),
+        None => None,
+    };
+
+    let response = finalize_upload(
+        &state,
+        &auth_user,
+        FinalizeUploadInput {
+            staged_path: &guard.path,
+            hash: staged_hash.unwrap_or_default(),
+            size,
+            original_name,
+            mime_type,
+            bucket_name,
+            folder_id: folder_uuid,
+            conflict_mode,
+        },
+    )
+    .await?;
+
+    Ok(Json(response))
 }
 
 /// List files owned by the current user (via user_files).

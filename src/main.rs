@@ -229,6 +229,19 @@ async fn main() {
         .await;
     });
 
+    // Background cleanup of abandoned/stale chunked-upload sessions and their
+    // staged chunks.
+    let upload_cleanup_shutdown = shutdown_tx.subscribe();
+    let upload_cleanup_state = state.clone();
+    tokio::spawn(async move {
+        keystone::utils::workers::uploads::run_upload_cleanup_worker(
+            upload_cleanup_state,
+            Duration::from_secs(300),
+            upload_cleanup_shutdown,
+        )
+        .await;
+    });
+
     // axum's default body limit (2 MiB) would otherwise reject multipart
     // uploads larger than that before the handler's own per-field cap applies.
     let upload_limit = settings

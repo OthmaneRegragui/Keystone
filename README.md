@@ -127,7 +127,20 @@ The public site key is also served by `GET /api/public/settings` (`captcha_enabl
 |----------|-------------|---------|
 | `KEYSTONE__STORAGE__BACKEND` | Storage backend type | `local` |
 | `STORAGE_LOCAL_PATHS` | Comma-separated storage directories | `./storage` |
-| `KEYSTONE__STORAGE__MAX_UPLOAD_SIZE_MB` | Max upload size in MB | `100` |
+| `KEYSTONE__STORAGE__MAX_UPLOAD_SIZE_MB` / `STORAGE_MAX_UPLOAD_SIZE_MB` | Max total file size in MB (single-request and chunked uploads) | `2048` |
+| `KEYSTONE__STORAGE__UPLOAD_CHUNK_SIZE_MB` / `STORAGE_UPLOAD_CHUNK_SIZE_MB` | Chunk size in MB for resumable chunked uploads (also the server-side cap per chunk request) | `24` |
+
+Resumable chunked uploads keep every HTTP request small enough to pass through a reverse proxy or Cloudflare Tunnel (~100 MB per-request limit). The UI automatically switches to chunked uploads above 64 MB; API clients can use the same endpoints for any file:
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| POST | `/api/files/uploads` | Create a session: `{ "name", "size", "mime_type"?, "bucket"?, "folder_id"?, "on_conflict"?, "chunk_size"? }` → `{ "id", "chunk_size", "total_chunks", "received_chunks", "expires_at", ... }` |
+| PUT | `/api/files/uploads/:id/chunks/:index` | Upload one raw chunk of the file (body = exact chunk bytes, not multipart) |
+| GET | `/api/files/uploads/:id` | Session status, including `received_chunks` for resume and the finalized `file` once completed |
+| POST | `/api/files/uploads/:id/complete` | Assemble and finalize. Optional JSON overrides `{ "name", "on_conflict", "overwrite" }` let a client resolve a `409 FILE_ALREADY_EXISTS` without re-uploading chunks |
+| DELETE | `/api/files/uploads/:id` | Cancel the session and delete staged chunks |
+
+Chunks are staged on disk under `<first storage path>/.keystone-uploads/` (or the system temp directory when no local path is configured). Sessions expire after 24 hours of inactivity and a background worker removes expired sessions and their staged chunks. Completion runs the same validation, quotas, deduplication, native-layout, FTP and bot rules as `POST /api/files`, then leaves the final file and staged data cleaned up. The same routes are available under `/api/bot/files/uploads*` for bot keys.
 
 In the Docker deployment `STORAGE_LOCAL_PATHS` is taken from `.env` (compose default: `/mnt/keystone/data`). Inside the container, bucket files land at:
 
@@ -428,6 +441,8 @@ Multipart form upload with content-addressed deduplication.
 }
 ```
 When `duplicate: true`, no new blob was written — only a new `user_files` reference. Uploading the same content with the same name into a **different folder** is plain deduplication and succeeds directly; only the same folder is treated as a name conflict. **Errors:** `400` empty file, `413` too large, `403` no upload permission, `409` name conflict when `on_conflict=reject`.
+
+For files larger than a reverse proxy's per-request limit, use the resumable chunked upload flow described under [Storage](#storage) (`POST /api/files/uploads`, `PUT /api/files/uploads/:id/chunks/:index`, `GET /api/files/uploads/:id`, `POST /api/files/uploads/:id/complete`, `DELETE /api/files/uploads/:id`). The single-request endpoint remains fully compatible for small files.
 
 #### GET `/api/files` — List Files
 Query params: `page` (default `1`), `per_page` (default `20`, max `100`), `search` (filename), `bucket` (name), `folder_id` (UUID).

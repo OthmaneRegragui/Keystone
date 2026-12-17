@@ -7,7 +7,8 @@ pub use repos::{
     AdminSettingRepository, ApiKeyRepository, AuditLogRepository, BucketRepository,
     FileRepository, GroupRepository, MirrorJobRepository, PreviewRepository,
     ShareRepository,
-    StorageObjectRepository, StoragePathRepository, UserRepository, UserFileRepository,
+    StorageObjectRepository, StoragePathRepository, UploadSessionRepository, UserRepository,
+    UserFileRepository,
 };
 
 /// Returns true if the sqlx error is a unique-constraint violation (PostgreSQL SQLSTATE 23505).

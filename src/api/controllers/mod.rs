@@ -5,3 +5,4 @@ pub mod dashboard;
 pub mod files;
 pub mod health;
 pub mod sharing;
+pub mod uploads;

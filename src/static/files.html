@@ -299,6 +299,9 @@
                 }
             } catch(e) { clearAuth(); window.location.href = '/login'; }
         })();
+        /* Files above this size use resumable chunked uploads (each chunk is a
+           separate request, keeping requests well under reverse-proxy limits). */
+        var CHUNKED_UPLOAD_THRESHOLD = 64 * 1024 * 1024;
         function fmtBytes(b) {
             var n = Number(b);
             if (!Number.isFinite(n) || n <= 0) return '0 B';
@@ -1080,8 +1083,14 @@
                             name: file.name,
                             size: file.size,
                             progress: 0,
-                            status: 'pending', /* pending | uploading | done | error */
-                            error: ''
+                            status: 'pending', /* pending | uploading | done | error | duplicate */
+                            error: '',
+                            uploadName: null,
+                            renameAttempt: false,
+                            overwrite: false,
+                            sessionId: null,
+                            chunkSize: 0,
+                            totalChunks: 0
                         });
                         self.startUpload(self.uploads[self.uploads.length - 1]);
                     }
@@ -1089,11 +1098,31 @@
                         alert('Skipped ' + bad.length + ' file(s) with invalid names:\n' + bad.join('\n'));
                     }
                 },
+                formatUploadError: function(j, fallback) {
+                    var detail = j && j.detail ? String(j.detail) : '';
+                    var prefixes = ['bad request: ', 'conflict: ', 'internal error: ', 'storage error: '];
+                    for (var i = 0; i < prefixes.length; i++) {
+                        if (detail.toLowerCase().indexOf(prefixes[i]) === 0) {
+                            detail = detail.slice(prefixes[i].length);
+                            break;
+                        }
+                    }
+                    return detail || (j && j.error) || fallback || 'Upload failed';
+                },
                 startUpload: function(entry) {
                     var self = this;
                     self.cancelAutoHide();
                     entry.status = 'uploading';
+                    entry.error = '';
                     self.refreshUploads();
+                    if (entry.file && entry.file.size > CHUNKED_UPLOAD_THRESHOLD) {
+                        self.startChunkedUpload(entry);
+                    } else {
+                        self.startSingleUpload(entry);
+                    }
+                },
+                startSingleUpload: function(entry) {
+                    var self = this;
                     var fd = new FormData();
                     fd.append('file', entry.file, entry.uploadName || entry.name);
                     if (entry.overwrite) fd.append('overwrite', 'true');
@@ -1137,15 +1166,7 @@
                                 return;
                             }
                             entry.status = 'error';
-                            var detail = j && j.detail ? String(j.detail) : '';
-                            var prefixes = ['bad request: ', 'conflict: ', 'internal error: '];
-                            for (var i = 0; i < prefixes.length; i++) {
-                                if (detail.toLowerCase().indexOf(prefixes[i]) === 0) {
-                                    detail = detail.slice(prefixes[i].length);
-                                    break;
-                                }
-                            }
-                            entry.error = detail || (j && j.error) || 'Upload failed';
+                            entry.error = self.formatUploadError(j, 'Upload failed');
                             self.refreshUploads();
                             self.scheduleAutoHide();
                         }
@@ -1162,6 +1183,210 @@
                     xhr.setRequestHeader('Authorization', 'Bearer ' + upTok);
                     xhr.send(fd);
                 },
+                /* Resumable chunked upload for large files: create a session,
+                   PUT each chunk as its own request, then complete. Retries a
+                   failed chunk and resumes from the server's received-chunk
+                   list (including after a page reload if the session id is
+                   kept on the entry). */
+                startChunkedUpload: function(entry) {
+                    var self = this;
+                    var token = null;
+                    try { token = localStorage.getItem('token'); } catch (e) {}
+                    var authHeaders = { 'Authorization': 'Bearer ' + token };
+
+                    var ensureSession = function() {
+                        if (entry.sessionId) return Promise.resolve();
+                        var payload = {
+                            name: entry.uploadName || entry.name,
+                            size: entry.file.size,
+                            mime_type: entry.file.type || null,
+                            bucket: self.selectedBucket || null,
+                            folder_id: self.currentFolderId || null,
+                            on_conflict: entry.overwrite ? 'overwrite' : (entry.renameAttempt ? 'rename' : 'reject'),
+                            overwrite: !!entry.overwrite
+                        };
+                        return self.authFetch('/api/files/uploads', {
+                            method: 'POST',
+                            headers: Object.assign({ 'Content-Type': 'application/json' }, authHeaders),
+                            body: JSON.stringify(payload)
+                        }).then(function(res) {
+                            if (res.status === 401) { clearAuth(); window.location.href = '/login'; throw new Error('Session expired'); }
+                            return res.json().catch(function(){return {};}).then(function(j) {
+                                if (!res.ok) throw new Error(self.formatUploadError(j, 'Could not start upload'));
+                                entry.sessionId = j.id;
+                                entry.chunkSize = j.chunk_size;
+                                entry.totalChunks = j.total_chunks;
+                            });
+                        });
+                    };
+
+                    var fetchStatus = function() {
+                        return self.authFetch('/api/files/uploads/' + encodeURIComponent(entry.sessionId), { headers: authHeaders })
+                            .then(function(res) {
+                                if (res.status === 401) { clearAuth(); window.location.href = '/login'; throw new Error('Session expired'); }
+                                return res.json().catch(function(){return {};}).then(function(j) {
+                                    if (res.status === 404) {
+                                        /* Expired or cancelled: start a fresh session. */
+                                        entry.sessionId = null;
+                                        entry.progress = 0;
+                                        return ensureSession().then(fetchStatus);
+                                    }
+                                    if (!res.ok) throw new Error(self.formatUploadError(j, 'Could not resume upload'));
+                                    entry.chunkSize = j.chunk_size;
+                                    entry.totalChunks = j.total_chunks;
+                                    return j;
+                                });
+                            });
+                    };
+
+                    var putChunk = function(index) {
+                        var start = index * entry.chunkSize;
+                        var end = Math.min(entry.file.size, start + entry.chunkSize);
+                        var blob = entry.file.slice(start, end);
+                        return new Promise(function(resolve, reject) {
+                            var xhr = new XMLHttpRequest();
+                            xhr.upload.addEventListener('progress', function(e) {
+                                if (e.lengthComputable) {
+                                    var done = start + e.loaded;
+                                    entry.progress = Math.min(99, Math.round((done / entry.file.size) * 100));
+                                    self.refreshUploads();
+                                }
+                            });
+                            xhr.addEventListener('load', function() {
+                                if (xhr.status === 401) { clearAuth(); window.location.href = '/login'; reject(new Error('Session expired')); return; }
+                                if (xhr.status >= 200 && xhr.status < 300) {
+                                    var done = end;
+                                    entry.progress = Math.min(99, Math.round((done / entry.file.size) * 100));
+                                    self.refreshUploads();
+                                    resolve();
+                                } else {
+                                    var j = null;
+                                    try { j = JSON.parse(xhr.responseText); } catch(ex) { j = null; }
+                                    reject(new Error(self.formatUploadError(j, 'Chunk upload failed')));
+                                }
+                            });
+                            xhr.addEventListener('error', function() { reject(new Error('Network error')); });
+                            xhr.addEventListener('abort', function() { reject(new Error('Upload aborted')); });
+                            xhr.open('PUT', '/api/files/uploads/' + encodeURIComponent(entry.sessionId) + '/chunks/' + index);
+                            xhr.setRequestHeader('Authorization', 'Bearer ' + token);
+                            xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+                            xhr.send(blob);
+                        });
+                    };
+
+                    var putChunkWithRetry = function(index) {
+                        var attempt = 0;
+                        var run = function() {
+                            attempt++;
+                            return putChunk(index).catch(function(err) {
+                                if (attempt >= 3) throw err;
+                                return new Promise(function(resolve) { setTimeout(resolve, 700 * attempt); }).then(run);
+                            });
+                        };
+                        return run();
+                    };
+
+                    var startOrResume = function() {
+                        return ensureSession().then(fetchStatus);
+                    };
+
+                    (entry.sessionId ? fetchStatus() : startOrResume())
+                        .then(function(status) {
+                            if (status && status.status === 'completed' && status.file) {
+                                return { file: status.file, duplicate: !!status.duplicate };
+                            }
+                            var received = {};
+                            var chunks = status && status.received_chunks ? status.received_chunks : [];
+                            for (var r = 0; r < chunks.length; r++) received[chunks[r]] = true;
+                            if (chunks.length > 0 && chunks.length < entry.totalChunks) {
+                                var approx = Math.round((chunks.length * entry.chunkSize / entry.file.size) * 100);
+                                entry.progress = Math.max(entry.progress, Math.min(99, approx));
+                                self.refreshUploads();
+                            }
+                            var chain = Promise.resolve();
+                            for (var i = 0; i < entry.totalChunks; i++) {
+                                (function(idx) {
+                                    if (received[idx]) return;
+                                    chain = chain.then(function() { return putChunkWithRetry(idx); });
+                                })(i);
+                            }
+                            return chain.then(function() {
+                                entry.progress = 99;
+                                self.refreshUploads();
+                                var completePayload = {};
+                                if (entry.uploadName) completePayload.name = entry.uploadName;
+                                completePayload.on_conflict = entry.overwrite ? 'overwrite' : (entry.renameAttempt ? 'rename' : 'reject');
+                                if (entry.overwrite) completePayload.overwrite = true;
+                                return self.authFetch('/api/files/uploads/' + encodeURIComponent(entry.sessionId) + '/complete', {
+                                    method: 'POST',
+                                    headers: Object.assign({ 'Content-Type': 'application/json' }, authHeaders),
+                                    body: JSON.stringify(completePayload)
+                                }).then(function(res) {
+                                    if (res.status === 401) { clearAuth(); window.location.href = '/login'; throw new Error('Session expired'); }
+                                    return res.json().catch(function(){return {};}).then(function(j) {
+                                        if (res.status >= 200 && res.status < 300) return j;
+                                        if (j && j.type && j.type.indexOf('FILE_ALREADY_EXISTS') !== -1) {
+                                            var dupErr = new Error(j.detail || 'File already exists');
+                                            dupErr.duplicate = true;
+                                            dupErr.detail = j.detail || '';
+                                            throw dupErr;
+                                        }
+                                        throw new Error(self.formatUploadError(j, 'Upload failed'));
+                                    });
+                                });
+                            });
+                        })
+                        .then(function(result) {
+                            if (result && result.file && result.file.name) {
+                                entry.name = result.file.name;
+                            }
+                            entry.sessionId = null;
+                            entry.uploadName = null;
+                            entry.renameAttempt = false;
+                            entry.overwrite = false;
+                            entry.status = 'done';
+                            entry.progress = 100;
+                            self.refreshUploads();
+                            self.loadFolder();
+                            self.scheduleAutoHide();
+                        })
+                        .catch(function(err) {
+                            if (err && err.duplicate) {
+                                entry.status = 'duplicate';
+                                entry.progress = 0;
+                                entry.error = err.detail || '';
+                                self.refreshUploads();
+                                self.openDuplicateDialog(entry);
+                                return;
+                            }
+                            entry.status = 'error';
+                            entry.error = (err && err.message) ? err.message : 'Upload failed';
+                            self.refreshUploads();
+                            self.scheduleAutoHide();
+                        });
+                },
+                cancelChunkedUpload: function(entry) {
+                    if (!entry || !entry.sessionId || entry.status === 'done') return;
+                    var sid = entry.sessionId;
+                    entry.sessionId = null;
+                    this.authFetch('/api/files/uploads/' + encodeURIComponent(sid), { method: 'DELETE' }).catch(function() {});
+                },
+                retryUpload: function(entry) {
+                    if (!entry) return;
+                    entry.error = '';
+                    entry.status = 'uploading';
+                    entry.progress = 0;
+                    this.startUpload(entry);
+                    this.refreshUploads();
+                },
+                clearAllUploads: function() {
+                    var self = this;
+                    this.uploads.forEach(function(u) {
+                        if (u.sessionId && u.status !== 'done') self.cancelChunkedUpload(u);
+                    });
+                    this.uploads = [];
+                    this.scheduleAutoHide();
+                },
                 refreshUploads: function() {
                     /* Force Alpine to re-render by reassigning the uploads array.
                        XHR callbacks run outside Alpine's tracking scope, so direct
@@ -1169,6 +1394,9 @@
                     this.uploads = this.uploads.slice();
                 },
                 removeUpload: function(id) {
+                    var self = this;
+                    var entry = this.uploads.find(function(u) { return u.id === id; });
+                    if (entry) self.cancelChunkedUpload(entry);
                     this.uploads = this.uploads.filter(function(u) { return u.id !== id; });
                     this.scheduleAutoHide();
                 },
@@ -1248,6 +1476,7 @@
                 ignoreFile: function(entry) {
                     this.closeDuplicateDialog();
                     if (!entry) return;
+                    this.cancelChunkedUpload(entry);
                     this.uploads = this.uploads.filter(function(u) { return u.id !== entry.id; });
                     this.refreshUploads();
                     this.maybeShowNextDuplicate();
@@ -3425,7 +3654,7 @@
                     <div class="flex items-center gap-1">
                         <button x-show="!hasActiveUploads()" x-on:click="clearCompleted()"
                             class="text-xs text-gray-400 hover:text-gray-600 px-2 py-1 rounded hover:bg-gray-100 transition">Clear done</button>
-                        <button x-on:click="uploads = []"
+                        <button x-on:click="clearAllUploads()"
                             class="p-1 rounded text-gray-400 hover:text-gray-600 hover:bg-gray-100 transition">
                             <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
                         </button>
@@ -3458,6 +3687,7 @@
                                     <span class="text-[10px] text-gray-400" x-show="u.status === 'uploading' && !u.sync" x-text="u.progress + '%'"></span>
                                     <span class="text-[10px] text-green-500 font-medium" x-show="u.status === 'done'">Done</span>
                                     <span class="text-[10px] text-amber-600 font-medium" x-show="u.status === 'duplicate'">Already exists</span>
+                                    <button x-show="u.status === 'error'" x-on:click="retryUpload(u)" class="text-[10px] text-indigo-600 hover:underline font-medium">Retry</button>
                                     <button x-on:click="removeUpload(u.id)" class="p-0.5 rounded text-gray-300 hover:text-gray-500 hover:bg-gray-100 transition">
                                         <svg class="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
                                     </button>

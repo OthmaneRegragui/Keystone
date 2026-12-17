@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use axum::body::Bytes;
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 
 /// One entry in a remote directory listing, used by the UI's cloud-sync
 /// indicators. Names are relative to the listed directory, not full keys.
@@ -25,6 +25,18 @@ pub trait StorageBackend: Send + Sync {
     ///
     /// If the key already exists the implementation MUST overwrite the previous value.
     async fn put(&self, key: &str, body: Bytes) -> AppResult<()>;
+
+    /// Store a blob whose bytes are staged in a local file.
+    ///
+    /// Backends that can copy or stream from disk should override this so
+    /// large uploads never have to be loaded into memory as one `Bytes`
+    /// buffer. The default reads the file into memory and delegates to `put`.
+    async fn put_from_path(&self, key: &str, path: &std::path::Path) -> AppResult<()> {
+        let data = tokio::fs::read(path).await.map_err(|e| {
+            AppError::Storage(format!("failed to read staged upload: {e}"))
+        })?;
+        self.put(key, Bytes::from(data)).await
+    }
 
     /// Retrieve a blob by key.
     ///
